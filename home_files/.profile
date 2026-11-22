@@ -19,4 +19,6 @@ function load_aliases() {
     fi
 }
 
-. "$HOME/.atuin/bin/env"
+if [ -r "$HOME/.atuin/bin/env" ]; then
+    . "$HOME/.atuin/bin/env"
+fi

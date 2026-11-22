@@ -126,7 +126,9 @@ To update submodules without running install scripts, use `git submodule update 
 
 Bash and zsh enable direnv with the shell-specific `direnv hook` when the `direnv` command is available. The `direnv` role installs that command for host profiles that include it, while the guarded hook keeps shells working on hosts where direnv is absent.
 
-zsh and Oh My Zsh enable [atuin](https://atuin.sh) shell history with `atuin init zsh --disable-up-arrow` when the `atuin` command is available; the guarded hook is placed last so atuin owns the Ctrl-R binding while the Up-arrow keeps native zsh history behaviour. The `atuin` role (currently in the `osx` host) installs atuin via Homebrew and links the managed `home_files/atuin/config.toml` to `~/.config/atuin/config.toml`. atuin is intentionally **not** wired into bash: its bash integration records history through `bash-preexec`/`ble.sh`, which this repo does not install.
+Interactive Bash and zsh enable [Atuin](https://atuin.sh) when available, keeping the Up-arrow on native shell history. Bash loads a user-installed `~/.bash-preexec.sh` if present. Copilot-managed Bash shells skip both history hooks so Copilot can keep its command-detection trap. The `atuin` role (currently in the `osx` host) installs Atuin via Homebrew and links its shared config.
+
+Non-interactive Bash login shells and non-interactive zsh load the shared `~/.path` so repo-managed wrappers and user-local commands are available. The shared PATH setup excludes current-directory entries such as `.` and empty segments from non-interactive shells; interactive shells still prepend `.`.
 
 ## Alias files
 

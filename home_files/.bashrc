@@ -80,9 +80,10 @@ if command -v direnv >/dev/null 2>&1; then
   eval "$(direnv hook bash)"
 fi
 
-. "$HOME/.atuin/bin/env"
-
-[[ -f ~/.bash-preexec.sh ]] && source ~/.bash-preexec.sh
-if command -v atuin >/dev/null 2>&1; then
-  eval "$(atuin init bash --disable-up-arrow)"
+# Copilot's managed Bash shells need their own command-detection DEBUG trap.
+if [[ -z ${__copilot_bashrc_sourced+x} && ${__copilot_bash_integration:-0} != 1 ]]; then
+  [[ -f ~/.bash-preexec.sh ]] && source ~/.bash-preexec.sh
+  if command -v atuin >/dev/null 2>&1; then
+    eval "$(atuin init bash --disable-up-arrow)"
+  fi
 fi

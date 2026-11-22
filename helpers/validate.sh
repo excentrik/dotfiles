@@ -893,6 +893,51 @@ check_zsh_syntax() {
     home_files/.zsh_prompt
 }
 
+check_bash_startup() {
+  status "Checking Bash login PATH and interactive history hooks"
+  local tmp_home file output mode expected
+  tmp_home="$(validation_workspace bash-startup)"
+  mkdir -p "${tmp_home}/bin" "${tmp_home}/tools with spaces" "${tmp_home}/.atuin/bin"
+  for file in .bash_profile .bashrc .exports .profile .path; do
+    ln -s "${BASE_DIR}/home_files/${file}" "${tmp_home}/${file}"
+  done
+  printf '#!/bin/sh\n' > "${tmp_home}/bin/path-probe"
+  chmod +x "${tmp_home}/bin/path-probe"
+
+  if ! output="$(
+    env -i HOME="${tmp_home}" PATH=".:./:/usr/bin::/bin:${tmp_home}/tools with spaces:" \
+      "${BASH}" --noprofile --norc -c '
+        . "$HOME/.bash_profile"
+        case ":$PATH:" in *:.:*|*:./:*|*::*) exit 1 ;; esac
+        case ":$PATH:" in *":$HOME/tools with spaces:"*) ;; *) exit 1 ;; esac
+        command -v path-probe
+      ' 2>&1
+  )" || [ "${output}" != "${tmp_home}/bin/path-probe" ]; then
+    echo "Expected a quiet Bash login setup with ~/bin and no current-directory PATH entries; got: ${output}" >&2
+    return 1
+  fi
+
+  printf 'export PATH="$HOME/.atuin/bin:$PATH"\n' > "${tmp_home}/.atuin/bin/env"
+  printf '#!/bin/sh\nprintf "atuin_probe=loaded\\n"\n' > "${tmp_home}/.atuin/bin/atuin"
+  chmod +x "${tmp_home}/.atuin/bin/atuin"
+  printf 'preexec_probe=loaded\n' > "${tmp_home}/.bash-preexec.sh"
+
+  for mode in DOTFILES_STARTUP_PROBE=1 __copilot_bashrc_sourced= __copilot_bash_integration=1; do
+    expected=loaded:loaded
+    case "${mode}" in __copilot_*) expected=: ;; esac
+    if ! env -i HOME="${tmp_home}" HUSH=1 TERM=dumb PATH=/usr/bin:/bin "${mode}" \
+      STARTUP_EXPECTED="${expected}" "${BASH}" --noprofile --rcfile "${tmp_home}/.bashrc" -ic '
+        [[ $PATH == .:* ]] || exit 1
+        [[ $(command -v atuin) == "$HOME/.atuin/bin/atuin" ]] || exit 1
+        [[ ${preexec_probe:-}:${atuin_probe:-} == "$STARTUP_EXPECTED" ]]
+      ' >"${tmp_home}/interactive-output" 2>&1; then
+      echo "Unexpected interactive Bash startup with ${mode}" >&2
+      cat "${tmp_home}/interactive-output" >&2
+      return 1
+    fi
+  done
+}
+
 check_zsh_noninteractive_path() {
   status "Checking non-interactive zsh PATH"
   if ! command -v zsh >/dev/null 2>&1; then
@@ -909,9 +954,11 @@ check_zsh_noninteractive_path() {
   printf '#!/usr/bin/env sh\n' > "${tmp_home}/bin/path-probe"
   chmod +x "${tmp_home}/bin/path-probe"
 
-  resolved="$(HOME="${tmp_home}" ZDOTDIR="${tmp_home}" PATH="/usr/bin:/bin" zsh -c 'command -v path-probe')"
-  if [ "${resolved}" != "${tmp_home}/bin/path-probe" ]; then
-    echo "Expected non-interactive zsh to resolve ~/bin tools; resolved: ${resolved}" >&2
+  if ! resolved="$(HOME="${tmp_home}" ZDOTDIR="${tmp_home}" PATH=".:./:/usr/bin::/bin:" zsh -c '
+    case ":$PATH:" in *:.:*|*:./:*|*::*) exit 1 ;; esac
+    command -v path-probe
+  ')" || [ "${resolved}" != "${tmp_home}/bin/path-probe" ]; then
+    echo "Expected non-interactive zsh to resolve ~/bin tools without current-directory PATH entries; resolved: ${resolved}" >&2
     rm -rf "${tmp_home}"
     return 1
   fi
@@ -7640,6 +7687,7 @@ main() {
   check_python_syntax
   check_apt_messages
   check_zsh_syntax
+  check_bash_startup
   check_zsh_noninteractive_path
   check_role_dependencies
   check_role_dependency_failures

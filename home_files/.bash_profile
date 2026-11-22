@@ -4,4 +4,12 @@
 if [ -f "$HOME/.bashrc" ]; then
     . "$HOME/.bashrc"
 fi
-. "$HOME/.atuin/bin/env"
+# Non-interactive login shells return from .bashrc before it sets PATH.
+case $- in
+    *i*) ;;
+      *)
+        if [ -r "$HOME/.path" ]; then
+            . "$HOME/.path"
+        fi
+        ;;
+esac

@@ -33,9 +33,14 @@ if ! [[ -z ${HOME} || "${PATH}" =~ ^${HOME}/bin ]]; then
     PATH="${HOME}/bin:${PATH}"
 fi
 
-PATH=".:${PATH}"
+case $- in
+    *i*) PATH=".:${PATH}" ;;
+esac
 
-# Remove duplicates while preserving first-seen order.
-PATH=$(echo ${PATH} | /usr/bin/awk -v RS=: -v ORS=: '!($0 in a) {a[$0]; print}')
+# Drop empty entries (implicit ".") and keep explicit "." interactive-only.
+PATH=$(printf '%s' "$PATH" | /usr/bin/awk -v RS=: -v ORS=: -v flags="$-" '
+    $0 == "" || (flags !~ /i/ && ($0 == "." || $0 == "./")) { next }
+    !seen[$0]++
+')
 PATH="${PATH%:}"    # remove trailing colon
 export PATH
