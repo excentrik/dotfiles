@@ -1,0 +1,222 @@
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from personal_review_test_support import (
+    ROOT,
+    SCRIPTS,
+    TemporaryDirectoryTestCase,
+    fake_gh_environment,
+    graphql_selection_fields,
+    make_private_directory,
+    run_python_script,
+    write_executable,
+)
+
+
+SCRIPT = SCRIPTS / "fetch_pr_snapshot.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+import fetch_pr_snapshot
+
+
+class SnapshotTests(TemporaryDirectoryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.artifact = make_private_directory(self.root / "artifacts")
+        self.gh = self.root / "gh"
+        write_executable(
+            self.gh,
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from personal_review_test_support import graphql_queries_are_balanced, graphql_selection_fields\n"
+            "a=sys.argv\n"
+            "open(os.environ['FAKE_CALLS'],'a').write(' '.join(a)+'\\n')\n"
+            "if 'user' in a: print('me'); raise SystemExit\n"
+            "if 'graphql' in a:\n"
+            " if not graphql_queries_are_balanced(a): raise SystemExit(1)\n"
+            " query=next(arg[6:] for arg in a if arg.startswith('query='))\n"
+            " pr={'headRefOid':'h'*40,'baseRefOid':'b'*40,'changedFiles':"
+            "int(os.environ.get('CHANGED','1'))}\n"
+            " if 'author' in graphql_selection_fields(query, ('repository', 'pullRequest')):\n"
+            "  author_fields=graphql_selection_fields(query, ('repository', 'pullRequest', 'author'))\n"
+            "  mode=os.environ.get('AUTHOR_MODE','login')\n"
+            "  if mode=='null': pr['author']=None\n"
+            "  elif mode=='missing': pass\n"
+            "  elif mode=='scalar': pr['author']='octocat'\n"
+            "  else:\n"
+            "   author={}\n"
+            "   if '__typename' in author_fields: author['__typename']='User'\n"
+            "   if 'login' in author_fields:\n"
+            "    if mode=='malformed': author['login']=42\n"
+            "    elif mode=='whitespace': author['login']='   '\n"
+            "    else: author['login']=os.environ.get('AUTHOR_LOGIN','author-user')\n"
+            "   pr['author']=author\n"
+            " print(json.dumps({'data': {'repository': {'pullRequest': pr}}})); raise SystemExit\n"
+            "if '-H' in a:\n"
+            " if os.environ.get('DIFF_FAIL'): raise SystemExit(7)\n"
+            " print('diff --git a/file.txt b/file.txt\\n@@ -1 +1 @@\\n-old\\n+new\\n'); raise SystemExit\n"
+            "files=[{'filename':'file.txt','status':'modified','patch':'@@ -1 +1 @@\\n-old\\n+new'}]\n"
+            "if os.environ.get('MISSING'): files=[{'filename':'missing.bin','status':'modified'}]\n"
+            "print(json.dumps({'merge_base_commit':{'sha':'m'*40},'files':files}))\n"
+        )
+        self.calls = self.root / "calls"
+
+    def run_script(self, *extra, env=None, first_capture=True,
+                   expected_base=None, expected_head=None, output="capture.diff"):
+        e = fake_gh_environment(self.calls, **(env or {}))
+        command = [
+            "--host", "github.com", "--owner", "o", "--repo", "r",
+            "--number", "1", "--artifact-dir", str(self.artifact),
+            "--output", output, "--gh", str(self.gh)]
+        if first_capture:
+            command.append("--first-capture")
+        else:
+            command.extend(["--expected-base", expected_base or "b" * 40,
+                            "--expected-head", expected_head or "h" * 40])
+        command.extend(extra)
+        return run_python_script(SCRIPT, *command, env=e)
+
+    def test_snapshot_capture_and_guards(self):
+        result = self.run_script("--first-capture", "--expected-head", "wrong")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.calls.exists())
+        result = self.run_script(first_capture=False, expected_base="wrong",
+                                 expected_head="wrong")
+        self.assertNotEqual(result.returncode, 0)
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        metadata = json.loads(result.stdout)
+        self.assertEqual(metadata["merge_base_oid"], "m" * 40)
+        self.assertEqual(metadata["pr_author"], "author-user")
+        self.assertFalse(metadata["assembled_from_json"])
+        self.assertTrue(metadata["complete"])
+        self.assertIn("--hostname github.com", self.calls.read_text())
+        self.assertNotEqual(self.run_script().returncode, 0)
+
+    def test_pr_author_metadata_for_self_null_and_valid_logins(self):
+        cases = (
+            ("non-author", {}, "author-user"),
+            ("self-authored", {"AUTHOR_LOGIN": "me"}, "me"),
+            ("null-author", {"AUTHOR_MODE": "null"}, None),
+            ("valid-login", {"AUTHOR_LOGIN": "author.user_1"}, "author.user_1"),
+        )
+        for name, env, expected in cases:
+            with self.subTest(author_case=name):
+                result = self.run_script(env=env, output=name + ".diff")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                metadata = json.loads(result.stdout)
+                self.assertEqual(metadata["pr_author"], expected)
+
+    def test_missing_or_malformed_author_fails_closed(self):
+        for mode in ("missing", "malformed", "whitespace", "scalar"):
+            with self.subTest(author_mode=mode):
+                result = self.run_script(env={"AUTHOR_MODE": mode})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid author", result.stderr)
+
+        result = self.run_script(env={"AUTHOR_LOGIN": "author\nuser"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("snapshot GraphQL response has invalid author", result.stderr)
+
+    def test_author_typename_selection_does_not_satisfy_login_requirement(self):
+        query = "query { repository { pullRequest { author{__typename} } } }"
+        pull_request_fields = graphql_selection_fields(
+            query, ("repository", "pullRequest"))
+        author_fields = graphql_selection_fields(
+            query, ("repository", "pullRequest", "author"))
+        self.assertIn("author", pull_request_fields)
+        self.assertEqual(author_fields, {"__typename"})
+        self.assertNotIn("login", author_fields)
+
+        response = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "headRefOid": "h" * 40,
+                        "baseRefOid": "b" * 40,
+                        "changedFiles": 1,
+                        "author": {"__typename": "User"},
+                    }
+                }
+            }
+        }
+        with mock.patch.object(fetch_pr_snapshot, "gh_call", return_value=response):
+            with self.assertRaisesRegex(
+                    fetch_pr_snapshot.TargetError, "invalid author"):
+                fetch_pr_snapshot.graphql("gh", "github.com", "o", "r", 1)
+
+    def test_aliased_login_is_not_treated_as_a_login_response_key(self):
+        query = ("query { repoAlias: repository { pullRequest { author { "
+                 "username: # response alias must not expose the schema field\n"
+                 "login } } } }")
+        author_fields = graphql_selection_fields(
+            query, ("repoAlias", "pullRequest", "author"))
+        self.assertEqual(author_fields, {"username"})
+        self.assertNotIn("login", author_fields)
+        self.assertEqual(graphql_selection_fields(query), {"repoAlias"})
+        self.assertEqual(graphql_selection_fields(query, "repository"), set())
+        self.assertEqual(graphql_selection_fields(
+            query, ("repository", "pullRequest", "author")), set())
+
+    def test_require_non_author_allows_only_a_verified_different_author(self):
+        result = self.run_script(
+            "--require-non-author", env={"AUTHOR_LOGIN": "author-user"},
+            output="different-author.diff")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["pr_author"], "author-user")
+
+        for login in ("me", "ME"):
+            with self.subTest(pr_author=login):
+                result = self.run_script(
+                    "--require-non-author", env={"AUTHOR_LOGIN": login},
+                    output="self-authored-" + login + ".diff")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    "cannot create hosted review: PR author is missing or matches acting account",
+                    result.stderr)
+
+        result = self.run_script(
+            "--require-non-author", env={"AUTHOR_MODE": "null"},
+            output="null-author-required.diff")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "cannot create hosted review: PR author is missing or matches acting account",
+            result.stderr)
+
+    def test_json_fallback_records_coverage(self):
+        result = self.run_script(env={"DIFF_FAIL": "1", "MISSING": "1", "CHANGED": "301"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        metadata = json.loads(result.stdout)
+        self.assertTrue(metadata["assembled_from_json"])
+        self.assertFalse(metadata["complete"])
+        self.assertTrue(any("300" in gap for gap in metadata["coverage_gaps"]))
+        self.assertTrue(any("missing patch" in gap for gap in metadata["coverage_gaps"]))
+
+    def test_graphql_errors_and_diff_reconciliation(self):
+        with mock.patch.object(fetch_pr_snapshot, "gh_call",
+                               return_value={"errors": [{"message": "bad"}],
+                                             "data": {"repository": {}}}):
+            with self.assertRaises(fetch_pr_snapshot.TargetError):
+                fetch_pr_snapshot.graphql("gh", "github.com", "o", "r", 1)
+
+        diff = ('diff --git "a/old name" "b/new name"\n'
+                'rename from old name\nrename to new name\n'
+                '@@ -1 +1 @@\n-old\n+new\n').encode()
+        self.assertEqual(fetch_pr_snapshot.parse_diff_paths(diff),
+                         [("old name", "new name")])
+        gaps = fetch_pr_snapshot._compare_gap(
+            [{"filename": "new name", "previous_filename": "old name",
+              "status": "renamed", "patch": "@@ -2 +2 @@\n-x\n+y"}], diff)
+        self.assertTrue(any("hunk header" in gap for gap in gaps))
+        empty = fetch_pr_snapshot._compare_gap(
+            [{"filename": "new name", "previous_filename": "old name",
+              "status": "renamed", "patch": "@@ -1 +1 @@\n-old\n+new"}],
+            diff.replace(b"-old\n+new\n", b""))
+        self.assertTrue(any("hunk" in gap for gap in empty))
+
+
+if __name__ == "__main__":
+    unittest.main()
