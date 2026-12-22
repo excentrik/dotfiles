@@ -39,9 +39,19 @@
 - Review coherent change sets rather than micro-edits. Use at most one Terra
   review and one final Sol review per phase; rerun review only after material
   changes invalidate its findings.
-- Use Terra for routine implementation and review. Reserve Sol for architecture,
-  high-risk integration, large-scope work, or one final branch review. Use
-  lightweight task agents for tests, builds, and verbose command output.
+- In Copilot, delegate routine code implementation to `code-implementer`
+  (defaults to `gpt-6-luna` with `high` reasoning). Where custom agents are
+  unavailable, including in Claude Code, delegate to the built-in
+  `general-purpose` agent; in Copilot, use `gpt-6-luna` with `high` reasoning,
+  otherwise Terra.
+- For headless `copilot -p` or `--blind` runs (such as benchmarks or
+  scripted reviews), isolate `cwd` with `-C "$(mktemp -d)"` or another
+  non-repository scratch directory and/or a temporary `COPILOT_HOME` so
+  ephemeral runs do not attach to a project in the Copilot app sidebar; prefer
+  in-session subagents when CLI-only flags are not needed.
+- Use Terra for routine review. Reserve Sol for architecture, high-risk
+  integration, large-scope work, or one final branch review. Use lightweight
+  task agents for tests, builds, and verbose command output.
 
 ## Operational safety
 
