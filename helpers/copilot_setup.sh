@@ -234,6 +234,11 @@ node_major_version() {
     node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true
 }
 
+volta_node_major_version() {
+    [ -x "${VOLTA_BIN_DIR}/node" ] || return 0
+    "${VOLTA_BIN_DIR}/node" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true
+}
+
 package_manager() {
     if command -v apt-get >/dev/null 2>&1 && command -v dpkg-query >/dev/null 2>&1; then
         echo "apt"
@@ -309,6 +314,14 @@ prepend_volta_bin() {
     PATH=":${PATH}:"
     PATH="${PATH//:${VOLTA_BIN_DIR}:/:}"
     PATH="${VOLTA_BIN_DIR}:${PATH#:}"
+    PATH="${PATH%:}"
+    export PATH
+}
+
+remove_volta_bin() {
+    PATH=":${PATH}:"
+    PATH="${PATH//:${VOLTA_BIN_DIR}:/:}"
+    PATH="${PATH#:}"
     PATH="${PATH%:}"
     export PATH
 }
@@ -408,48 +421,62 @@ is_supported_node_major() {
     esac
 }
 
-ensure_supported_node() {
+ensure_volta_supported_node() {
     local major
 
-    prepend_volta_bin
-    prepend_local_node_bin
-    major="$(node_major_version)"
+    major="$(volta_node_major_version)"
     if is_supported_node_major "${major}"; then
         return 0
     fi
 
-    if command -v volta >/dev/null 2>&1; then
-        echo "Installing Node.js ${COPILOT_MIN_NODE_MAJOR}.x with Volta for GitHub Copilot CLI..."
-        if volta install "node@${COPILOT_MIN_NODE_MAJOR}"; then
-            prepend_volta_bin
-            hash -r
-            major="$(node_major_version)"
-            if is_supported_node_major "${major}"; then
-                return 0
-            fi
-        else
-            echo "warning: Volta could not install Node.js ${COPILOT_MIN_NODE_MAJOR}.x." >&2
-        fi
+    echo "Installing Node.js ${COPILOT_MIN_NODE_MAJOR}.x with Volta for GitHub Copilot CLI..."
+    volta install "node@${COPILOT_MIN_NODE_MAJOR}" || true
+    prepend_volta_bin
+    hash -r
+    major="$(volta_node_major_version)"
+    if is_supported_node_major "${major}"; then
+        return 0
     fi
 
-    if activate_local_node_install; then
-        major="$(node_major_version)"
-        if is_supported_node_major "${major}"; then
-            return 0
-        fi
-    fi
+    echo "warning: Volta's Node.js is unsupported (found version ${major:-unknown}); GitHub Copilot CLI requires Node.js ${COPILOT_MIN_NODE_MAJOR} or newer." >&2
+    return 1
+}
 
+warn_unsupported_node() {
+    local major
+
+    major="$(node_major_version)"
     if [ -n "${major}" ]; then
         echo "warning: GitHub Copilot CLI requires Node.js ${COPILOT_MIN_NODE_MAJOR} or newer; found Node.js ${major}. Installing a local Node.js ${COPILOT_MIN_NODE_MAJOR}.x runtime..." >&2
-    else
-        echo "warning: GitHub Copilot CLI requires Node.js ${COPILOT_MIN_NODE_MAJOR} or newer; Node.js was not found. Installing a local Node.js ${COPILOT_MIN_NODE_MAJOR}.x runtime..." >&2
+        return
     fi
 
-    if install_local_node_for_copilot; then
-        major="$(node_major_version)"
-        if is_supported_node_major "${major}"; then
-            return 0
-        fi
+    echo "warning: GitHub Copilot CLI requires Node.js ${COPILOT_MIN_NODE_MAJOR} or newer; Node.js was not found. Installing a local Node.js ${COPILOT_MIN_NODE_MAJOR}.x runtime..." >&2
+}
+
+ensure_supported_node() {
+    prepend_volta_bin
+    prepend_local_node_bin
+    if is_supported_node_major "$(node_major_version)"; then
+        return 0
+    fi
+
+    if command -v volta >/dev/null 2>&1 &&
+        ensure_volta_supported_node &&
+        is_supported_node_major "$(node_major_version)"; then
+        return 0
+    fi
+
+    if activate_local_node_install &&
+        is_supported_node_major "$(node_major_version)"; then
+        return 0
+    fi
+
+    warn_unsupported_node
+
+    if install_local_node_for_copilot &&
+        is_supported_node_major "$(node_major_version)"; then
+        return 0
     fi
 
     echo "warning: unable to provision Node.js ${COPILOT_MIN_NODE_MAJOR}+; skipping GitHub Copilot CLI install." >&2
@@ -491,12 +518,19 @@ install_copilot_cli() {
     prepend_volta_bin
 
     if command -v volta >/dev/null 2>&1; then
-        echo "Installing/updating GitHub Copilot CLI with Volta..."
-        if volta install "@github/copilot"; then
-            hash -r
-            return 0
+        if ensure_volta_supported_node; then
+            echo "Installing/updating GitHub Copilot CLI with Volta..."
+            if volta install "@github/copilot"; then
+                hash -r
+                return 0
+            fi
+            echo "warning: Volta could not install GitHub Copilot CLI; falling back to npm." >&2
+        else
+            echo "warning: Volta could not provide a supported Node.js runtime; falling back to npm with the verified runtime." >&2
         fi
-        echo "warning: Volta could not install GitHub Copilot CLI; falling back to npm." >&2
+        remove_volta_bin
+        prepend_local_node_bin
+        hash -r
     fi
 
     if ! command -v npm >/dev/null 2>&1; then

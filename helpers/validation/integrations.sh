@@ -360,24 +360,37 @@ check_role_dependency_dry_run() {
   rm -rf "${tmp_home}"
 }
 check_copilot_setup_volta_bootstraps_node() {
-  status "Checking Copilot setup bootstraps Node with Volta"
+  status "Checking Copilot setup uses a supported Volta Node.js"
   local tmp_home
   local tmp_bin
   local output
+  local operation_log
+  local npm_log
+  local volta_npm_log
+  local expected_operations
 
   tmp_home="$(validation_workspace copilot-volta-home)"
   tmp_bin="$(validation_workspace copilot-volta-bin)"
+  operation_log="${tmp_home}/volta-operations.log"
+  npm_log="${tmp_home}/npm-operations.log"
+  volta_npm_log="${tmp_home}/volta-npm-operations.log"
+  mkdir -p "${tmp_home}/.local/bin" "${tmp_home}/.volta/bin"
 
   cat > "${tmp_bin}/volta" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 
 volta_bin="${VOLTA_HOME:-${HOME}/.volta}/bin"
+operation_log="${HOME}/volta-operations.log"
 
 case "${1:-}" in
   install)
+    printf '%s\n' "${2:-}" >> "${operation_log}"
     case "${2:-}" in
       node@24)
+        if [ "${FAKE_VOLTA_NODE_INSTALL_FAIL:-0}" = "1" ]; then
+          exit 1
+        fi
         mkdir -p "${volta_bin}"
         cat > "${volta_bin}/node" <<'NODE'
 #!/usr/bin/env bash
@@ -390,8 +403,9 @@ NODE
         chmod +x "${volta_bin}/node"
         ;;
       @github/copilot)
-        if [ "$(node -p 'process.versions.node.split(".")[0]')" != "24" ]; then
-          echo "error: Node 24 is not available." >&2
+        volta_major="$("${volta_bin}/node" -p 'process.versions.node.split(".")[0]')"
+        if [ "${volta_major}" -lt 24 ]; then
+          echo "error: Volta's Node.js is not supported." >&2
           exit 1
         fi
         cat > "${volta_bin}/copilot" <<'COPILOT'
@@ -407,7 +421,7 @@ COPILOT
 esac
 SH
   chmod +x "${tmp_bin}/volta"
-  cat > "${tmp_bin}/node" <<'SH'
+  cat > "${tmp_home}/.volta/bin/node" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = "-p" ]; then
   printf '20\n'
@@ -415,19 +429,50 @@ else
   printf 'v20.0.0\n'
 fi
 SH
-  chmod +x "${tmp_bin}/node"
+  chmod +x "${tmp_home}/.volta/bin/node"
+  cat > "${tmp_home}/.volta/bin/npm" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${HOME}/volta-npm-operations.log"
+exit 1
+SH
+  chmod +x "${tmp_home}/.volta/bin/npm"
+  cat > "${tmp_home}/.local/bin/node" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-p" ]; then
+  printf '24\n'
+else
+  printf 'v24.0.0\n'
+fi
+SH
+  chmod +x "${tmp_home}/.local/bin/node"
   cat > "${tmp_bin}/copilot" <<'SH'
 #!/usr/bin/env bash
 echo "Cannot find GitHub Copilot CLI" >&2
 exit 1
 SH
   chmod +x "${tmp_bin}/copilot"
-  cat > "${tmp_bin}/npm" <<'SH'
+  cat > "${tmp_home}/.local/bin/npm" <<'SH'
 #!/usr/bin/env bash
-echo "error: unexpected npm fallback" >&2
-exit 1
+set -euo pipefail
+printf '%s\n' "$*" >> "${HOME}/npm-operations.log"
+if [ "${FAKE_NPM_FAIL:-0}" = "1" ]; then
+  echo "error: unexpected npm fallback" >&2
+  exit 1
+fi
+if [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 24 ]; then
+  echo "error: npm did not use the verified Node.js runtime." >&2
+  exit 1
+fi
+mkdir -p "${NPM_CONFIG_PREFIX}/bin"
+cat > "${NPM_CONFIG_PREFIX}/bin/copilot" <<'COPILOT'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+  printf 'GitHub Copilot CLI 1.0.80\n'
+fi
+COPILOT
+chmod +x "${NPM_CONFIG_PREFIX}/bin/copilot"
 SH
-  chmod +x "${tmp_bin}/npm"
+  chmod +x "${tmp_home}/.local/bin/npm"
   cat > "${tmp_bin}/curl" <<'SH'
 #!/usr/bin/env bash
 exit 1
@@ -439,6 +484,7 @@ SH
     HOME="${tmp_home}" \
     VOLTA_HOME="${tmp_home}/.volta" \
     PATH="${tmp_bin}:/usr/bin:/bin" \
+    FAKE_NPM_FAIL=1 \
     DOTFILES_COPILOT_IMPECCABLE=0 \
     helpers/copilot_setup.sh 2>&1
   )"; then
@@ -446,17 +492,82 @@ SH
     return 1
   fi
 
-  if ! printf '%s\n' "${output}" | grep -q 'GitHub Copilot CLI is in PATH'; then
-    echo "Expected Copilot setup to finish after Volta provisions Node.js." >&2
+  expected_operations="$(printf '%s\n' 'node@24' '@github/copilot')"
+  if [ "$(cat "${operation_log}")" != "${expected_operations}" ]; then
+    echo "Expected Volta to upgrade Node.js before installing Copilot." >&2
     echo "${output}" >&2
     return 1
   fi
 
-  if ! [ -x "${tmp_home}/.volta/bin/node" ]; then
-    echo "Expected Volta to provision the Node.js shim." >&2
+  if [ "$("${tmp_home}/.volta/bin/node" -p 'process.versions.node.split(".")[0]')" != "24" ]; then
+    echo "Expected Volta's Node.js shim to report version 24." >&2
     echo "${output}" >&2
     return 1
   fi
+
+  if [ -s "${npm_log}" ]; then
+    echo "Expected Volta's supported Node.js to avoid npm fallback." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  if ! printf '%s\n' "${output}" | grep -q 'GitHub Copilot CLI is in PATH'; then
+    echo "Expected Copilot setup to finish after Volta upgrades its Node.js." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  cat > "${tmp_home}/.volta/bin/node" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-p" ]; then
+  printf '20\n'
+else
+  printf 'v20.0.0\n'
+fi
+SH
+  chmod +x "${tmp_home}/.volta/bin/node"
+  rm -f "${tmp_home}/.volta/bin/copilot"
+  : > "${operation_log}"
+  : > "${npm_log}"
+
+  if ! output="$(
+    env -u COPILOT_HOME \
+    HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
+    PATH="${tmp_bin}:/usr/bin:/bin" \
+    FAKE_VOLTA_NODE_INSTALL_FAIL=1 \
+    DOTFILES_COPILOT_IMPECCABLE=0 \
+    helpers/copilot_setup.sh 2>&1
+  )"; then
+    echo "${output}" >&2
+    return 1
+  fi
+
+  if [ "$(cat "${operation_log}")" != "node@24" ]; then
+    echo "Expected Copilot installation with Volta to be skipped after its Node.js upgrade failed." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  if ! grep -Fxq 'install -g @github/copilot' "${npm_log}"; then
+    echo "Expected npm fallback after Volta could not install Node.js 24." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  if [ -s "${volta_npm_log}" ]; then
+    echo "Expected the unsupported Volta npm shim to be removed from PATH before fallback." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  if ! printf '%s\n' "${output}" | grep -q 'GitHub Copilot CLI is in PATH'; then
+    echo "Expected the npm fallback to install Copilot with the local Node.js 24 runtime." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  rm -rf "${tmp_home}" "${tmp_bin}"
 }
 check_copilot_settings_enable_experimental() {
   status "Checking Copilot settings enable experimental mode"
