@@ -11,8 +11,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from extract_removed_rules import (GIT_NEW_PATH_PREFIXES, ExtractError,
+                                   _decode_quoted_path, _take_git_path_token,
+                                   _take_quoted_path, parse_rename_path)
 from pr_common import (TargetError, exclusive_write, fail, gh_call,
-                       resolve_target, validate_artifact_dir)
+                       quote_git_path, resolve_target, validate_artifact_dir)
 
 
 class SnapshotError(Exception):
@@ -24,30 +27,115 @@ def parse_diff_paths(diff: bytes) -> List[Tuple[str, str]]:
     for line in diff.decode("utf-8", "surrogateescape").splitlines():
         if not line.startswith("diff --git "):
             continue
-        rest = line[len("diff --git "):]
-        match = re.match(r'(?:"?a/(.*?)"?)[ \t]+(?:"?b/(.*?)"?)$', rest)
-        if match:
-            result.append(match.groups())
+        try:
+            paths = _parse_diff_header_paths(line)
+        except ExtractError:
+            continue
+        if paths is not None:
+            result.append(paths)
     return result
+
+
+def _parse_diff_header_paths(line: str) -> Optional[Tuple[str, str]]:
+    remainder = line[len("diff --git "):]
+    if remainder.startswith('"'):
+        old_part, remainder = _take_quoted_path(remainder)
+        remainder = remainder.lstrip()
+        if remainder.startswith('"'):
+            new_part, trailing = _take_quoted_path(remainder)
+            if trailing.strip():
+                raise ExtractError("malformed unified-diff git header")
+        else:
+            new_part = remainder
+    elif '"' in remainder:
+        old_part, remainder = _take_git_path_token(remainder)
+        new_part, trailing = _take_quoted_path(remainder.lstrip())
+        if trailing.strip():
+            raise ExtractError("malformed unified-diff git header")
+    elif len(remainder.split()) > 2:
+        return _identical_unquoted_pair(remainder)
+    else:
+        old_part, remainder = _take_git_path_token(remainder)
+        new_part, remainder = _take_git_path_token(remainder)
+        if remainder.strip():
+            raise ExtractError("malformed unified-diff git header")
+
+    return (_decode_diff_path(old_part, "a/"),
+            _decode_diff_path(new_part, "b/"))
+
+
+def _identical_unquoted_pair(value: str) -> Optional[Tuple[str, str]]:
+    paths = set()
+    for prefix in GIT_NEW_PATH_PREFIXES:
+        separator = " " + prefix
+        offset = 0
+        while (split_at := value.find(separator, offset)) >= 0:
+            old_path = value[:split_at]
+            new_path = prefix + value[split_at + len(separator):]
+            if old_path.startswith("a/") and old_path[2:] == new_path[len(prefix):]:
+                paths.add(old_path[2:])
+            offset = split_at + 1
+    path = next(iter(paths)) if len(paths) == 1 else None
+    return (path, path) if path is not None else None
+
+
+def _decode_diff_path(part: str, prefix: str) -> str:
+    path = _decode_quoted_path(part) if part.startswith('"') else part
+    if not path.startswith(prefix) or len(path) == len(prefix):
+        raise ExtractError("malformed unified-diff git header")
+    return path[len(prefix):]
+
+
+def _decoded_rename_path(value: str) -> Optional[str]:
+    try:
+        return parse_rename_path(value)
+    except ExtractError:
+        return None
+
+
+def _record_rename(record: Dict[str, Any], line: str,
+                   rename_paths: Dict[str, Optional[str]],
+                   current_pair: Optional[Tuple[str, str]],
+                   records: Dict[Tuple[str, str], Dict[str, Any]]
+                   ) -> Optional[Tuple[str, str]]:
+    kind, label = ("from", "rename from ") if line.startswith(
+        "rename from ") else ("to", "rename to ")
+    path = _decoded_rename_path(line[len(label):])
+    record["markers"].add(label + (path if path is not None else line[len(label):]))
+    rename_paths[kind] = path
+    if not all(rename_paths.values()):
+        return current_pair
+    if current_pair is not None:
+        return current_pair
+    renamed_pair = (rename_paths["from"], rename_paths["to"])
+    records[renamed_pair] = record
+    return renamed_pair
 
 
 def _diff_records(diff: bytes) -> Dict[Tuple[str, str], Dict[str, Any]]:
     records: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    current = None
+    current_record = None
+    current_pair = None
+    rename_paths: Dict[str, Optional[str]] = {"from": None, "to": None}
     for line in diff.decode("utf-8", "surrogateescape").splitlines():
         if line.startswith("diff --git "):
             paths = parse_diff_paths((line + "\n").encode("utf-8", "surrogateescape"))
-            current = paths[0] if paths else None
-            if current:
-                records[current] = {"hunks": [], "markers": set(), "binary": False}
-        elif current:
-            record = records[current]
+            current_pair = paths[0] if paths else None
+            current_record = {"hunks": [], "markers": set(), "binary": False}
+            rename_paths = {"from": None, "to": None}
+            if current_pair:
+                records[current_pair] = current_record
+        elif current_record:
+            record = current_record
             if line.startswith("@@ "):
                 record["hunks"].append([line, []])
             elif record["hunks"]:
                 record["hunks"][-1][1].append(line)
-            if line.startswith(("rename from ", "rename to ", "new file mode ",
-                                "deleted file mode ")):
+            if not record["hunks"] and line.startswith(("rename from ", "rename to ")):
+                current_pair = _record_rename(
+                    record, line, rename_paths, current_pair, records)
+            elif not record["hunks"] and line.startswith(
+                    ("new file mode ", "deleted file mode ")):
                 record["markers"].add(line)
             if line.startswith(("Binary files ", "GIT binary patch")):
                 record["binary"] = True
@@ -75,11 +163,13 @@ def patch_for_file(item: Dict[str, Any]) -> bytes:
     filename = str(item.get("filename", ""))
     previous = item.get("previous_filename")
     left, right = previous or filename, filename
-    lines = ["diff --git a/{} b/{}".format(left, right)]
+    lines = ["diff --git {} {}".format(
+        quote_git_path("a/" + left), quote_git_path("b/" + right))]
     status = item.get("status")
     if status == "renamed":
         lines += ["similarity index {}".format(item.get("similarity", 100)),
-                  "rename from {}".format(left), "rename to {}".format(right)]
+                  "rename from {}".format(quote_git_path(left)),
+                  "rename to {}".format(quote_git_path(right))]
     if status == "added" and item.get("mode"):
         lines.append("new file mode {}".format(item["mode"]))
     elif status == "removed" and item.get("mode"):

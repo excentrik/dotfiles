@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from pr_common import parse_worktree_roots, quote_git_path
+
 
 MAX_BINARY_CAPTURE_BYTES = 1024 * 1024
 BINARY_PROBE_BYTES = 8192
@@ -88,6 +90,20 @@ def run_git(repo: Path, args: Sequence[str], index: Optional[Path] = None,
     return result
 
 
+def git_filemode_enabled(repo: Path) -> bool:
+    result = run_git(repo, ["config", "--bool", "core.filemode"], check=False)
+    if result.returncode == 1:
+        return True
+    if result.returncode != 0:
+        fail("unable to read core.filemode configuration")
+    value = result.stdout.strip().lower()
+    if value == b"true":
+        return True
+    if value == b"false":
+        return False
+    fail("git config returned an invalid core.filemode value")
+
+
 def git_supports_attr_source(repo: Path) -> bool:
     version = run_git(repo, ["--version"]).stdout.decode("utf-8", "replace")
     match = re.search(r"\bgit version (\d+)\.(\d+)(?:\.(\d+))?", version)
@@ -112,7 +128,7 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def validate_artifact_dir(path: Path, repo: Path) -> None:
+def validate_artifact_dir(path: Path, repo: Path) -> Path:
     if not path.is_dir() or path.is_symlink():
         fail("artifact directory must be an existing real directory")
     st = path.stat()
@@ -124,18 +140,18 @@ def validate_artifact_dir(path: Path, repo: Path) -> None:
         fail("artifact directory must have owner rwx permissions")
     artifact = path.resolve(strict=True)
     roots = [repo.resolve(strict=True)]
-    worktrees = run_git(repo, ["worktree", "list", "--porcelain"]).stdout.decode(
-        "utf-8", "surrogateescape")
-    for line in worktrees.splitlines():
-        if line.startswith("worktree "):
-            candidate = Path(line[9:]).resolve(strict=False)
-            roots.append(candidate)
+    worktrees = run_git(repo, ["worktree", "list", "--porcelain", "-z"]).stdout
+    try:
+        roots.extend(parse_worktree_roots(worktrees))
+    except ValueError as exc:
+        fail("unable to parse Git worktrees: {}".format(exc))
     for root in roots:
         try:
             artifact.relative_to(root)
         except ValueError:
             continue
         fail("artifact directory must be outside repository and all worktrees")
+    return artifact
 
 
 def exclusive_child(directory: Path, name: str, data: bytes = b"", mode: int = 0o600) -> Path:
@@ -376,6 +392,90 @@ def worktree_commit_oid(repo: Path, relative: str) -> Optional[str]:
     return value if re.fullmatch(r"[0-9a-f]{40,64}", value) else None
 
 
+def normalized_file_mode(mode: Optional[int]) -> Optional[int]:
+    if mode is None:
+        return None
+    return 0o100755 if mode & 0o111 else 0o100644
+
+
+def mode_only_diff_header(path: str, old_mode: Optional[int],
+                          new_mode: Optional[int]) -> bytes:
+    old_mode = normalized_file_mode(old_mode)
+    new_mode = normalized_file_mode(new_mode)
+    if old_mode is None or new_mode is None or old_mode == new_mode:
+        return b""
+    return ("diff --git {} {}\nold mode {:06o}\nnew mode {:06o}\n".format(
+        quote_git_path("a/" + path), quote_git_path("b/" + path),
+        old_mode, new_mode)).encode("ascii")
+
+
+def _format_mode_headers(old_mode: Optional[int],
+                         new_mode: Optional[int]) -> bytes:
+    if old_mode is None or new_mode is None or old_mode == new_mode:
+        return b""
+    return ("old mode {:06o}\nnew mode {:06o}\n".format(
+        old_mode, new_mode)).encode("ascii")
+
+
+def _rewrite_diff_header_line(
+    line: bytes, path: str, has_old_path: bool, has_new_path: bool,
+    old_mode: Optional[int], new_mode: Optional[int], inserted_modes: bool,
+    old_rewritten: bool, new_rewritten: bool,
+) -> Tuple[bytes, bool, bool, bool]:
+    mode_headers = _format_mode_headers(old_mode, new_mode)
+    if line.startswith(b"diff --git "):
+        ending = b"\n" if line.endswith(b"\n") else b""
+        header = "diff --git {} {}\n".format(
+            quote_git_path("a/" + path), quote_git_path("b/" + path))
+        return header.encode("ascii")[:-1] + ending + mode_headers, bool(
+            mode_headers) or inserted_modes, old_rewritten, new_rewritten
+    if has_old_path and line.startswith(b"--- ") and not old_rewritten:
+        ending = b"\n" if line.endswith(b"\n") else b""
+        header = "--- {}\n".format(quote_git_path("a/" + path))
+        return header.encode("ascii")[:-1] + ending, inserted_modes, True, new_rewritten
+    if has_new_path and line.startswith(b"+++ ") and not new_rewritten:
+        ending = b"\n" if line.endswith(b"\n") else b""
+        header = "+++ {}\n".format(quote_git_path("b/" + path))
+        return header.encode("ascii")[:-1] + ending, inserted_modes, old_rewritten, True
+    if (line.startswith(b"index ") and mode_headers and not inserted_modes):
+        return mode_headers + line, True, old_rewritten, new_rewritten
+    if line.startswith(b"new file mode ") and old_mode is None and new_mode is not None:
+        ending = b"\n" if line.endswith(b"\n") else b""
+        return ("new file mode {:06o}".format(new_mode).encode("ascii") + ending,
+                inserted_modes, old_rewritten, new_rewritten)
+    if (line.startswith(b"deleted file mode ") and old_mode is not None
+            and new_mode is None):
+        ending = b"\n" if line.endswith(b"\n") else b""
+        return ("deleted file mode {:06o}".format(old_mode).encode("ascii")
+                + ending, inserted_modes, old_rewritten, new_rewritten)
+    return line, inserted_modes, old_rewritten, new_rewritten
+
+
+def _rewrite_diff_headers(diff: bytes, path: str, has_old_path: bool,
+                          has_new_path: bool, old_mode: Optional[int],
+                          new_mode: Optional[int]) -> bytes:
+    lines = diff.splitlines(keepends=True)
+    rewritten: List[bytes] = []
+    inserted_modes = old_rewritten = new_rewritten = False
+    for index, line in enumerate(lines):
+        if line.startswith(b"Binary files "):
+            left = quote_git_path("a/" + path) if has_old_path else "/dev/null"
+            right = quote_git_path("b/" + path) if has_new_path else "/dev/null"
+            ending = line[len(line.rstrip(b"\r\n")):]
+            rewritten.append(
+                "Binary files {} and {} differ".format(left, right).encode("ascii")
+                + ending)
+            return b"".join(rewritten)
+        if line.startswith((b"@@ ", b"GIT binary patch")):
+            return b"".join(rewritten) + b"".join(lines[index:])
+        rewritten_line, inserted_modes, old_rewritten, new_rewritten = (
+            _rewrite_diff_header_line(
+                line, path, has_old_path, has_new_path, old_mode, new_mode,
+                inserted_modes, old_rewritten, new_rewritten))
+        rewritten.append(rewritten_line)
+    return b"".join(rewritten)
+
+
 def diff_no_index(repo: Path, artifact: Path, path: str, old: Optional[bytes],
                   new: Optional[bytes], tag: str, counter: int,
                   old_mode: Optional[int], new_mode: Optional[int],
@@ -394,48 +494,15 @@ def diff_no_index(repo: Path, artifact: Path, path: str, old: Optional[bytes],
         env=git_env(repo), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode not in (0, 1):
         fail("git diff --no-index failed for {} (status {})".format(path, result.returncode))
-    text = result.stdout.decode("utf-8", "surrogateescape")
-    normalized_old_mode = (
-        0o100755 if old_mode is not None and old_mode & 0o111 else
-        0o100644 if old_mode is not None else None
-    )
-    normalized_new_mode = (
-        0o100755 if new_mode is not None and new_mode & 0o111 else
-        0o100644 if new_mode is not None else None
-    )
+    normalized_old_mode = normalized_file_mode(old_mode)
+    normalized_new_mode = normalized_file_mode(new_mode)
     mode_changed = (normalized_old_mode is not None and normalized_new_mode is not None
                     and normalized_old_mode != normalized_new_mode)
     if result.returncode == 0 and mode_changed and old is not None and new is not None and old == new:
-        return ("diff --git a/{} b/{}\nold mode {:06o}\nnew mode {:06o}\n".format(
-            path, path, normalized_old_mode, normalized_new_mode)).encode(
-                "utf-8", "surrogateescape")
-    display = path
-    rewritten: List[str] = []
-    inserted_modes = False
-    for line in text.splitlines(keepends=True):
-        if line.startswith("diff --git "):
-            ending = "\n" if line.endswith("\n") else ""
-            rewritten.append("diff --git a/{} b/{}{}".format(display, display, ending))
-            if mode_changed:
-                rewritten.append("old mode {:06o}\n".format(normalized_old_mode))
-                rewritten.append("new mode {:06o}\n".format(normalized_new_mode))
-                inserted_modes = True
-        elif old_path and line.startswith("--- "):
-            ending = "\n" if line.endswith("\n") else ""
-            rewritten.append("--- a/{}{}".format(display, ending))
-        elif new_path and line.startswith("+++ "):
-            ending = "\n" if line.endswith("\n") else ""
-            rewritten.append("+++ b/{}{}".format(display, ending))
-        elif line.startswith("index ") and mode_changed and not inserted_modes:
-            rewritten.append("old mode {:06o}\n".format(normalized_old_mode))
-            rewritten.append("new mode {:06o}\n".format(normalized_new_mode))
-            rewritten.append(line)
-        elif line.startswith("new file mode ") and normalized_old_mode is None and normalized_new_mode is not None:
-            ending = "\n" if line.endswith("\n") else ""
-            rewritten.append("new file mode {:06o}{}".format(normalized_new_mode, ending))
-        else:
-            rewritten.append(line)
-    return "".join(rewritten).encode("utf-8", "surrogateescape")
+        return mode_only_diff_header(path, normalized_old_mode, normalized_new_mode)
+    return _rewrite_diff_headers(
+        result.stdout, path, old_path is not None, new_path is not None,
+        normalized_old_mode, normalized_new_mode)
 
 
 def index_paths(repo: Path, index: Path,
@@ -903,7 +970,7 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
     top = run_git(repo, ["rev-parse", "--show-toplevel"]).stdout.decode().strip()
     if repo != Path(top).resolve(strict=True):
         fail("--repo must resolve to the Git worktree root")
-    validate_artifact_dir(artifact, repo)
+    artifact = validate_artifact_dir(artifact, repo)
     output_name = Path(args.output).name
     if Path(args.output).parent not in (Path("."), Path("")):
         fail("--output must be a direct child name")
@@ -1074,6 +1141,7 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
     if args.mode in ("all local content", "local changes only"):
         assert pinned_index is not None
         sections.append(b"BEGIN LAYER: unstaged index-to-worktree\n")
+        filemode_enabled = git_filemode_enabled(repo)
         autocrlf = run_git(
             repo, ["config", "--get", "core.autocrlf"], check=False,
             git_directory=index_git_directory).stdout.strip().lower()
@@ -1201,11 +1269,21 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
                 index_git_directory)
             if gap_detail:
                 gaps.append(gap_detail)
-            if not skip_indexed and indexed != captured:
+            effective_captured_mode = captured_mode
+            if not filemode_enabled and indexed_mode is not None:
+                effective_captured_mode = indexed_mode
+            norm_indexed = normalized_file_mode(indexed_mode)
+            norm_captured = normalized_file_mode(effective_captured_mode)
+            mode_changed = (norm_indexed is not None and norm_captured is not None
+                            and norm_indexed != norm_captured)
+            if skip_indexed and mode_changed:
+                sections.append(mode_only_diff_header(
+                    path, indexed_mode, effective_captured_mode))
+            elif not skip_indexed and (indexed != captured or mode_changed):
                 diff_counter += 1
                 sections.append(diff_no_index(repo, artifact, path, indexed, captured, "unstaged",
                                               diff_counter, indexed_mode,
-                                              captured_mode, captured_path))
+                                              effective_captured_mode, captured_path))
         sections.append(b"END LAYER: unstaged index-to-worktree\n")
         sections.append(b"BEGIN LAYER: non-ignored untracked files\n")
         for path in parse_paths(run_git(

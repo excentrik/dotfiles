@@ -24,6 +24,11 @@ DIFF_SHA256="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(j
 OWNER="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.loads(sys.argv[1])["owner"])' "$SNAPSHOT_METADATA")" || exit 1
 REPO="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.loads(sys.argv[1])["repo"])' "$SNAPSHOT_METADATA")" || exit 1
 NUMBER="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.loads(sys.argv[1])["number"])' "$SNAPSHOT_METADATA")" || exit 1
+HOST="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.loads(sys.argv[1])["host"])' "$SNAPSHOT_METADATA")" || exit 1
+SNAPSHOT_BASE="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.loads(sys.argv[1])["base_oid"])' "$SNAPSHOT_METADATA")" || exit 1
+SNAPSHOT_HEAD="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.loads(sys.argv[1])["head_oid"])' "$SNAPSHOT_METADATA")" || exit 1
+HEAD="$SNAPSHOT_HEAD"
+SNAPSHOT_ACCOUNT="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c 'import json,sys; print(json.loads(sys.argv[1])["acting_account"])' "$SNAPSHOT_METADATA")" || exit 1
 ```
 
 The script also records `pr_author`, alongside the acting account, base/head

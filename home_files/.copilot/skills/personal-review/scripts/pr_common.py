@@ -7,7 +7,7 @@ import re
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 
@@ -17,6 +17,56 @@ class TargetError(Exception):
 
 def fail(message: str) -> "None":
     raise TargetError(message)
+
+
+def parse_worktree_roots(output: bytes) -> List[Path]:
+    if not output or not output.endswith(b"\0"):
+        raise ValueError("truncated Git worktree list")
+    roots: List[Path] = []
+    stanza_start = True
+    for record in output.split(b"\0"):
+        if not record:
+            stanza_start = True
+            continue
+        if stanza_start:
+            if not record.startswith(b"worktree ") or not record[9:]:
+                raise ValueError("malformed Git worktree list")
+            roots.append(Path(record[9:].decode("utf-8", "surrogateescape"))
+                         .resolve(strict=False))
+            stanza_start = False
+            continue
+        if record.startswith(b"worktree "):
+            raise ValueError("malformed Git worktree list")
+    if not roots:
+        raise ValueError("Git worktree list returned no worktree roots")
+    return roots
+
+
+def quote_git_path(path: str) -> str:
+    raw = os.fsencode(path)
+    if not any(byte < 0x20 or byte >= 0x7F or byte in (0x22, 0x5C)
+               for byte in raw):
+        return raw.decode("ascii")
+    escapes = {
+        0x07: r"\a",
+        0x08: r"\b",
+        0x09: r"\t",
+        0x0A: r"\n",
+        0x0B: r"\v",
+        0x0C: r"\f",
+        0x0D: r"\r",
+        0x22: r"\"",
+        0x5C: r"\\",
+    }
+    quoted = []
+    for byte in raw:
+        if byte in escapes:
+            quoted.append(escapes[byte])
+        elif byte < 0x20 or byte >= 0x7F:
+            quoted.append("\\{:03o}".format(byte))
+        else:
+            quoted.append(chr(byte))
+    return '"' + "".join(quoted) + '"'
 
 
 def resolve_target(args: Any) -> Tuple[str, str, str, int]:
@@ -72,15 +122,15 @@ def validate_artifact_dir(path: Path, repo: Optional[Path] = None) -> Path:
             })
             result = subprocess.run(
                 ["git", "-c", "core.fsmonitor=false", "-C", str(root),
-                 "worktree", "list", "--porcelain"],
+                 "worktree", "list", "--porcelain", "-z"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             if result.returncode:
                 detail = result.stderr.decode("utf-8", "replace").strip()
                 fail("unable to enumerate Git worktrees: {}".format(detail))
-            roots = [root]
-            for line in result.stdout.decode("utf-8", "surrogateescape").splitlines():
-                if line.startswith("worktree "):
-                    roots.append(Path(line[9:]).resolve(strict=False))
+            try:
+                roots = [root, *parse_worktree_roots(result.stdout)]
+            except ValueError as exc:
+                fail("unable to parse Git worktrees: {}".format(exc))
             if any(resolved == candidate or candidate in resolved.parents
                    for candidate in roots):
                 fail("artifact directory must be outside repository and worktrees")

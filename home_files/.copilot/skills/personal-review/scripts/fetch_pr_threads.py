@@ -91,6 +91,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise ThreadError(str(exc))
     directory = validate_artifact_dir(Path(args.artifact_dir),
                                        Path(args.repo_root) if args.repo_root else None)
+    if args.expected_head is not None and not args.expected_head.strip():
+        raise ThreadError("expected head SHA must not be empty")
     threads: List[Dict[str, Any]] = []
     seen_threads: set = set()
     seen_comments: set = set()
@@ -115,7 +117,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             fail("viewer login is invalid")
         if not isinstance(observed_head, str) or not observed_head:
             fail("headRefOid is invalid")
-        if args.expected_head and args.expected_head != observed_head:
+        if args.expected_head is not None and args.expected_head != observed_head:
             fail("head SHA does not match expected snapshot")
         nodes, pinfo = validate_connection(connection, "outer reviewThreads")
         for raw in nodes:

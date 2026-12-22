@@ -94,6 +94,14 @@ class ThreadTests(TemporaryDirectoryTestCase):
         self.assertTrue(any("T1" in gap for gap in payload["coverage_gaps"]))
         self.assertEqual([thread["id"] for thread in payload["threads"]], ["T1", "T2"])
 
+    def test_empty_expected_head_is_rejected_before_graphql(self):
+        for expected_head in ("", " \t"):
+            with self.subTest(expected_head=expected_head):
+                result = self.run_script("--expected-head", expected_head)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("expected head SHA must not be empty", result.stderr)
+        self.assertFalse(self.calls.exists())
+
     def test_graphql_brace_validation(self):
         for argument, expected in (
             ("query={}", True),

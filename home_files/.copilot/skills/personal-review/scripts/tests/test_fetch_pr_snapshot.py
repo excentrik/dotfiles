@@ -217,6 +217,135 @@ class SnapshotTests(TemporaryDirectoryTestCase):
             diff.replace(b"-old\n+new\n", b""))
         self.assertTrue(any("hunk" in gap for gap in empty))
 
+    def test_quoted_git_paths_reconcile_with_compare_inventory(self):
+        entries = (
+            ("café.md", "modified", None, "@@ -1 +1 @@\n-old\n+new"),
+            ("naïve.md", "renamed", "café.md", "@@ -1 +1 @@\n-before\n+after"),
+            ('tab\t"quote.md', "modified", None, "@@ -1 +1 @@\n-a\n+b"),
+        )
+        quoted = (
+            b'"a/caf\\303\\251.md"',
+            b'"b/caf\\303\\251.md"',
+            b'"a/na\\303\\257ve.md"',
+            b'"b/na\\303\\257ve.md"',
+            b'"a/tab\\t\\"quote.md"',
+            b'"b/tab\\t\\"quote.md"',
+        )
+        diff = (
+            b"diff --git " + quoted[0] + b" " + quoted[1]
+            + b"\n--- " + quoted[0] + b"\n+++ " + quoted[1]
+            + b"\n@@ -1 +1 @@\n-old\n+new\n"
+            + b"diff --git " + quoted[0] + b" " + quoted[3]
+            + b"\nsimilarity index 50%\nrename from "
+            + b'"caf\\303\\251.md"\nrename to "na\\303\\257ve.md"'
+            + b"\n--- " + quoted[0] + b"\n+++ " + quoted[3]
+            + b"\n@@ -1 +1 @@\n-before\n+after\n"
+            + b"diff --git " + quoted[4] + b" " + quoted[5]
+            + b"\n--- " + quoted[4] + b"\n+++ " + quoted[5]
+            + b"\n@@ -1 +1 @@\n-a\n+b\n"
+        )
+        files = [
+            {"filename": name, "status": status, "previous_filename": previous,
+             "patch": patch}
+            for name, status, previous, patch in entries
+        ]
+        self.assertEqual(
+            fetch_pr_snapshot.parse_diff_paths(diff),
+            [("café.md", "café.md"), ("café.md", "naïve.md"),
+             ('tab\t"quote.md', 'tab\t"quote.md')])
+        self.assertEqual(fetch_pr_snapshot._compare_gap(files, diff), [])
+
+        renamed_patch = fetch_pr_snapshot.patch_for_file(files[1])
+        self.assertIn(b'diff --git "a/caf\\303\\251.md" "b/na\\303\\257ve.md"',
+                      renamed_patch)
+        self.assertIn(b'rename from "caf\\303\\251.md"', renamed_patch)
+        self.assertIn(b'rename to "na\\303\\257ve.md"', renamed_patch)
+        self.assertEqual(
+            fetch_pr_snapshot._compare_gap(
+                [files[1]], renamed_patch),
+            [])
+
+        graphql_response = {
+            "data": {"repository": {"pullRequest": {
+                "headRefOid": "h" * 40, "baseRefOid": "b" * 40,
+                "changedFiles": len(files), "author": {"login": "author-user"}}}}
+        }
+        compare = {"files": files, "merge_base_commit": {"sha": "m" * 40}}
+        with mock.patch.object(
+                fetch_pr_snapshot, "gh_call",
+                side_effect=[b"me\n", graphql_response, diff, compare]):
+            from contextlib import redirect_stdout
+            from io import StringIO
+
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                status = fetch_pr_snapshot.main([
+                    "--host", "github.com", "--owner", "o", "--repo", "r",
+                    "--number", "1", "--artifact-dir", str(self.artifact),
+                    "--output", "quoted.diff", "--first-capture"])
+        self.assertEqual(status, 0)
+        metadata = json.loads(stdout.getvalue())
+        self.assertTrue(metadata["complete"])
+        self.assertEqual(metadata["coverage_gaps"], [])
+
+    def test_leading_space_paths_and_mismatched_rename_headers(self):
+        leading_space_diff = (
+            b"diff --git a/ name b/ name\n"
+            b"@@ -1 +1 @@\n-old\n+new\n")
+        leading_space_file = {
+            "filename": " name", "status": "modified",
+            "patch": "@@ -1 +1 @@\n-old\n+new",
+        }
+        self.assertEqual(
+            fetch_pr_snapshot.parse_diff_paths(leading_space_diff),
+            [(" name", " name")])
+        self.assertEqual(
+            fetch_pr_snapshot._compare_gap(
+                [leading_space_file], leading_space_diff),
+            [])
+
+        multi_space_diff = (
+            b"diff --git a/two words.txt b/two words.txt\n"
+            b"@@ -1 +1 @@\n-old\n+new\n")
+        multi_space_file = {
+            "filename": "two words.txt", "status": "modified",
+            "patch": "@@ -1 +1 @@\n-old\n+new",
+        }
+        self.assertEqual(
+            fetch_pr_snapshot.parse_diff_paths(multi_space_diff),
+            [("two words.txt", "two words.txt")])
+        self.assertEqual(
+            fetch_pr_snapshot._compare_gap([multi_space_file], multi_space_diff),
+            [])
+
+        ambiguous_rename_diff = (
+            b"diff --git a/old words.txt b/new words.txt\n"
+            b"rename from old words.txt\nrename to new words.txt\n"
+            b"@@ -1 +1 @@\n-old\n+new\n")
+        ambiguous_rename_file = {
+            "filename": "new words.txt", "previous_filename": "old words.txt",
+            "status": "renamed", "patch": "@@ -1 +1 @@\n-old\n+new",
+        }
+        self.assertEqual(
+            fetch_pr_snapshot.parse_diff_paths(ambiguous_rename_diff), [])
+        self.assertEqual(
+            fetch_pr_snapshot._compare_gap(
+                [ambiguous_rename_file], ambiguous_rename_diff),
+            [])
+
+        mismatched_rename_diff = (
+            b"diff --git a/unrelated b/unrelated\n"
+            b"rename from old.txt\nrename to new.txt\n"
+            b"@@ -1 +1 @@\n-old\n+new\n")
+        renamed_file = {
+            "filename": "new.txt", "previous_filename": "old.txt",
+            "status": "renamed", "patch": "@@ -1 +1 @@\n-old\n+new",
+        }
+        gaps = fetch_pr_snapshot._compare_gap(
+            [renamed_file], mismatched_rename_diff)
+        self.assertTrue(
+            any("missing compare file new.txt" in gap for gap in gaps), gaps)
+
 
 if __name__ == "__main__":
     unittest.main()

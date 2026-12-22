@@ -25,6 +25,7 @@ from personal_review_test_support import (
 SCRIPT = SCRIPTS / "capture_local_diff.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import capture_local_diff
+import pr_common
 from pr_common import TargetError, validate_artifact_dir
 
 
@@ -140,6 +141,143 @@ class CaptureTests(TemporaryDirectoryTestCase):
         ]
         self.assertIn("+exit 10", executable_section)
         self.assertNotIn("old mode", executable_section)
+
+    def test_diff_no_index_preserves_hunk_headers_and_quotes_paths(self):
+        diff = capture_local_diff.diff_no_index(
+            self.repo, self.artifact, "markers.txt", b"-- removed\n",
+            b"++ added\n", "markers", 1, 0o100644, 0o100644)
+        self.assertIn(b"--- removed\n", diff)
+        self.assertIn(b"+++ added\n", diff)
+        self.assertEqual(diff.count(b"--- a/markers.txt\n"), 1)
+        self.assertEqual(diff.count(b"+++ b/markers.txt\n"), 1)
+
+        paths = (
+            ("tab\tfile.txt", b'"a/tab\\tfile.txt"', b'"b/tab\\tfile.txt"'),
+            ('quote"name.txt', b'"a/quote\\"name.txt"', b'"b/quote\\"name.txt"'),
+            ("café.md", b'"a/caf\\303\\251.md"', b'"b/caf\\303\\251.md"'),
+            ("line\nbreak.txt", b'"a/line\\nbreak.txt"', b'"b/line\\nbreak.txt"'),
+        )
+        for index, (path, left, right) in enumerate(paths, start=1):
+            with self.subTest(path=path):
+                content = capture_local_diff.diff_no_index(
+                    self.repo, self.artifact, path, b"before\n", b"after\n",
+                    "quoted-content", index, 0o100644, 0o100644)
+                self.assertTrue(content.startswith(
+                    b"diff --git " + left + b" " + right + b"\n"))
+                self.assertIn(b"--- " + left + b"\n", content)
+                self.assertIn(b"+++ " + right + b"\n", content)
+
+                mode_only = capture_local_diff.diff_no_index(
+                    self.repo, self.artifact, path, b"same\n", b"same\n",
+                    "quoted-mode", index, 0o100644, 0o100755)
+                self.assertEqual(
+                    mode_only,
+                    b"diff --git " + left + b" " + right
+                    + b"\nold mode 100644\nnew mode 100755\n")
+
+    def test_diff_no_index_rewrites_binary_paths_and_deleted_executable_mode(self):
+        binary = capture_local_diff.diff_no_index(
+            self.repo, self.artifact, "binary.dat", b"\x00old",
+            b"\x00new", "binary", 1, 0o100644, 0o100644)
+        self.assertIn(
+            b"Binary files a/binary.dat and b/binary.dat differ\n", binary)
+        self.assertNotIn(b"binary-1-old", binary)
+        self.assertNotIn(b"binary-1-new", binary)
+
+        deleted = capture_local_diff.diff_no_index(
+            self.repo, self.artifact, "deleted.sh", b"#!/bin/sh\n", None,
+            "deleted", 1, 0o100755, None)
+        self.assertIn(b"deleted file mode 100755\n", deleted)
+        self.assertNotIn(b"deleted file mode 100644\n", deleted)
+
+    def test_parse_worktree_roots_rejects_truncated_output(self):
+        for output in (b"worktree /repo", b""):
+            with self.subTest(output=output):
+                with self.assertRaisesRegex(
+                        ValueError, "truncated Git worktree list"):
+                    pr_common.parse_worktree_roots(output)
+
+    def test_executable_mode_only_changes_are_captured_in_local_layers(self):
+        executable = self.repo / "mode.sh"
+        executable.write_bytes(b"#!/bin/sh\n")
+        executable.chmod(0o644)
+        self.git("add", "mode.sh")
+        self.git("commit", "-qm", "add non-executable script")
+        self.base = self.git("rev-parse", "HEAD")
+
+        for old_mode, new_mode in ((0o644, 0o755), (0o755, 0o644)):
+            executable.chmod(new_mode)
+            for index, mode in enumerate(
+                    ("all local content", "local changes only")):
+                with self.subTest(old_mode=old_mode, new_mode=new_mode, mode=mode):
+                    artifact = make_private_directory(
+                        self.root / "mode-artifacts-{}-{}".format(new_mode, index))
+                    result = self.capture(
+                        mode, artifact=artifact,
+                        output="mode-{}-{}.diff".format(new_mode, index))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    diff = (artifact / "mode-{}-{}.diff".format(
+                        new_mode, index)).read_bytes()
+                    self.assertIn(b"diff --git a/mode.sh b/mode.sh\n", diff)
+                    self.assertIn(
+                        "old mode {:06o}\n".format(
+                            0o100644 if old_mode == 0o644 else 0o100755).encode(),
+                        diff)
+                    self.assertIn(
+                        "new mode {:06o}\n".format(
+                            0o100644 if new_mode == 0o644 else 0o100755).encode(),
+                        diff)
+            if new_mode == 0o755:
+                executable.chmod(0o755)
+                self.git("add", "mode.sh")
+                self.git("commit", "-qm", "make script executable")
+                self.base = self.git("rev-parse", "HEAD")
+
+    def test_core_filemode_false_ignores_raw_chmod_change(self):
+        script = self.repo / "mode.sh"
+        script.write_bytes(b"#!/bin/sh\n")
+        script.chmod(0o644)
+        self.git("add", "mode.sh")
+        self.git("commit", "-qm", "add script")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("config", "core.filemode", "false")
+        script.chmod(0o755)
+
+        result = self.capture("local changes only", include_base=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = (self.artifact / "capture.diff").read_bytes()
+        unstaged = output[
+            output.index(b"BEGIN LAYER: unstaged index-to-worktree"):
+            output.index(b"END LAYER: unstaged index-to-worktree")]
+        self.assertNotIn(b"diff --git a/mode.sh b/mode.sh", unstaged)
+        self.assertNotIn(b"old mode", unstaged)
+
+        script.write_bytes(b"#!/bin/sh\nchanged\n")
+        self.artifact = make_private_directory(
+            self.root / "filemode-false-content-artifacts")
+        result = self.capture("local changes only", include_base=False,
+                              output="content.diff")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        content_diff = (self.artifact / "content.diff").read_bytes()
+        self.assertIn(b"+changed\n", content_diff)
+        self.assertNotIn(b"old mode", content_diff)
+        self.assertNotIn(b"new mode", content_diff)
+
+    def test_relative_artifact_directory_resolves_outside_repo_cwd(self):
+        relative_artifact = "relative-artifacts"
+        make_private_directory(self.root / relative_artifact)
+        arguments = [
+            "--repo", str(self.repo), "--expected-head", self.git("rev-parse", "HEAD"),
+            "--base", self.base, "--merge-base", self.base,
+            "--mode", "all local content", "--artifact-dir", relative_artifact,
+            "--output", "relative.diff",
+        ]
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), *arguments], cwd=self.root,
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / relative_artifact / "relative.diff").is_file())
+        self.assertFalse((self.repo / relative_artifact).exists())
 
     def test_colon_prefixed_path_uses_its_own_indexed_blob(self):
         special = self.repo / "0:payload"
@@ -1004,6 +1142,26 @@ class CaptureTests(TemporaryDirectoryTestCase):
                       metadata["coverage_gaps"])
         self.assertEqual(metadata["captured_worktree"], [])
 
+    def test_large_skipped_file_still_reports_executable_mode_change(self):
+        large_text = b"x" * (1024 * 1024 + 1)
+        large_file = self.repo / "large.txt"
+        large_file.write_bytes(large_text)
+        large_file.chmod(0o644)
+        self.git("add", "large.txt")
+        self.git("commit", "-qm", "add large text")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("config", "core.filemode", "true")
+        large_file.chmod(0o755)
+
+        result = self.capture("local changes only", include_base=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = (self.artifact / "capture.diff").read_bytes()
+        self.assertIn("large.txt: large indexed blob skipped (> 1 MiB)",
+                      json.loads(result.stdout)["coverage_gaps"])
+        self.assertIn(b"diff --git a/large.txt b/large.txt\n", output)
+        self.assertIn(b"old mode 100644\nnew mode 100755\n", output)
+        self.assertNotIn(large_text[:100], output)
+
     def test_large_indexed_binary_deleted_or_replaced_is_skipped(self):
         binary_data = b"\x00" + b"x" * (2 * 1024 * 1024)
         deleted = self.repo / "large-deleted.bin"
@@ -1080,11 +1238,24 @@ class CaptureTests(TemporaryDirectoryTestCase):
         linked = self.root / "linked-artifacts"
         linked.symlink_to(outside, target_is_directory=True)
         self.assertNotEqual(self.capture(artifact=linked, output="x").returncode, 0)
-        linked_worktree = self.root / "linked-worktree"
+        linked_worktree = self.root / 'linked "café" worktree'
         self.git("worktree", "add", "-q", "-b", "linked", str(linked_worktree))
         try:
-            with self.assertRaises(TargetError):
-                validate_artifact_dir(linked_worktree / "artifacts", self.repo)
+            worktree_artifacts = make_private_directory(
+                linked_worktree / "artifacts")
+            with self.assertRaisesRegex(
+                    TargetError, "outside repository and worktrees"):
+                pr_common.validate_artifact_dir(worktree_artifacts, self.repo)
+            with self.assertRaisesRegex(
+                    capture_local_diff.CaptureError,
+                    "outside repository and all worktrees"):
+                capture_local_diff.validate_artifact_dir(
+                    worktree_artifacts, self.repo)
+            capture_result = self.capture(
+                artifact=worktree_artifacts, output="linked.diff")
+            self.assertNotEqual(capture_result.returncode, 0)
+            self.assertIn("outside repository and all worktrees",
+                          capture_result.stderr)
         finally:
             self.git("worktree", "remove", "-f", str(linked_worktree))
         (self.repo / "sub").mkdir()
@@ -1098,6 +1269,27 @@ class CaptureTests(TemporaryDirectoryTestCase):
         self.assertIn("--repo must resolve to the Git worktree root", sub_result.stderr)
         inside_result = self.capture(artifact=inside, output="x")
         self.assertIn("artifact directory must be outside repository", inside_result.stderr)
+        failed_git = subprocess.CompletedProcess(
+            ["git", "worktree", "list"], 1, b"", b"unsupported option")
+        with mock.patch.object(pr_common.subprocess, "run", return_value=failed_git):
+            with self.assertRaisesRegex(TargetError, "unable to enumerate Git worktrees"):
+                pr_common.validate_artifact_dir(outside, self.repo)
+        with mock.patch.object(capture_local_diff.subprocess, "run",
+                               return_value=failed_git):
+            with self.assertRaisesRegex(
+                    capture_local_diff.CaptureError, "git worktree list"):
+                capture_local_diff.validate_artifact_dir(outside, self.repo)
+        empty_git = subprocess.CompletedProcess(
+            ["git", "worktree", "list"], 0, b"", b"")
+        with mock.patch.object(pr_common.subprocess, "run", return_value=empty_git):
+            with self.assertRaisesRegex(TargetError, "unable to parse Git worktrees"):
+                pr_common.validate_artifact_dir(outside, self.repo)
+        with mock.patch.object(capture_local_diff.subprocess, "run",
+                               return_value=empty_git):
+            with self.assertRaisesRegex(
+                    capture_local_diff.CaptureError,
+                    "unable to parse Git worktrees"):
+                capture_local_diff.validate_artifact_dir(outside, self.repo)
 
     def test_unmerged_paths_are_reported_as_coverage_gaps(self):
         self.git("branch", "conflict-side")
