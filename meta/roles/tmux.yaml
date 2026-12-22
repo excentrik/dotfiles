@@ -4,6 +4,10 @@
 - apt:
     - tmux
 
+- defaults:
+    link:
+      create: true
+
 - link:
     ~/.tmux.conf: home_files/.tmux.conf
     ~/bin/mosh-tmux-session: home_files/bin/mosh-tmux-session

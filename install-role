@@ -145,18 +145,15 @@ source "${BASE_DIR}/helpers/extensions.sh"
 source "${BASE_DIR}/helpers/hosts.sh"
 source "${BASE_DIR}/helpers/role_dependencies.sh"
 
-_ENV="$(extensions_detect_core_host)"
-
 if ! extensions_initialize; then
   exit 1
 fi
+extensions_detect_effective_host || exit 1
+_ENV="${EXTENSION_EFFECTIVE_HOST}"
 extensions_resolve_host "${_ENV}" || exit 1
 _HOST_FAMILY="${EXTENSION_SELECTED_FAMILY}"
 extensions_apply_host_env "${_ENV}" || exit 1
 extensions_configure_role_dependencies
-if [ "${EXTENSIONS_ENABLED}" -eq 1 ] && [ -d "${BASE_DIR}/extensions" ]; then
-  echo "warning: install-role uses generic core host detection and does not select extension host profiles." >&2
-fi
 
 if ! DIRECTIVE_OUTPUT="$(extensions_host_directive_exclusions "${_HOST_FAMILY}")"; then
   echo "error: host directive exclusion collection failed." >&2

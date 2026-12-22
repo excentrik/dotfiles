@@ -36,6 +36,18 @@ warning: npm global prefix is not writable by the current user.
 HELP
 }
 
+print_bunx_help() {
+    cat >&2 <<'HELP'
+warning: 'bunx' not found. Claude is configured to use:
+
+  bunx -y ccstatusline@latest
+
+Install Bun before using the shared Claude status line:
+  - macOS: ./install-role bun
+  - Linux/WSL: install Bun with the official installer or your package manager
+HELP
+}
+
 remove_retired_managed_link() {
     local link_path="$1"
     local retired_target="$2"
@@ -138,6 +150,7 @@ for key in (
     "effortLevel",
     "autoCompactEnabled",
     "useAutoModeDuringPlan",
+    "statusLine",
     "outputStyle",
 ):
     if key in source:
@@ -168,6 +181,10 @@ install_default_file \
 merge_claude_settings_defaults \
     "${BASE_DIR}/home_files/.claude/settings.json" \
     "$HOME/.claude/settings.json"
+install_default_file \
+    "${BASE_DIR}/home_files/.config/ccstatusline/settings.json" \
+    "$HOME/.config/ccstatusline/settings.json" \
+    "default ccstatusline config"
 install_default_file \
     "${BASE_DIR}/home_files/.claude/output-styles/direct_fable.md" \
     "$HOME/.claude/output-styles/direct_fable.md" \
@@ -202,4 +219,8 @@ if command -v claude >/dev/null 2>&1; then
     echo "Claude Code is in PATH: $(which claude)"
 else
     echo "warning: 'claude' not found in PATH after install. You may need to restart your shell." >&2
+fi
+
+if ! command -v bunx >/dev/null 2>&1; then
+    print_bunx_help
 fi

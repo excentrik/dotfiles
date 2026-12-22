@@ -150,22 +150,8 @@ else
     echo "error: extensions are disabled; zero-argument ./install requires an explicit core host." >&2
     exit 1
   fi
-  if extensions_detect_host; then
-    detector_status=0
-  else
-    detector_status=$?
-  fi
-  case "${detector_status}" in
-    0)
-      _ENV="${EXTENSION_DETECTED_HOST}"
-      ;;
-    1)
-      _ENV="$(extensions_detect_core_host)"
-      ;;
-    *)
-      exit 1
-      ;;
-  esac
+  extensions_detect_effective_host || exit 1
+  _ENV="${EXTENSION_EFFECTIVE_HOST}"
   extensions_resolve_host "${_ENV}" || exit 1
 fi
 _HOST_FAMILY="${EXTENSION_SELECTED_FAMILY}"

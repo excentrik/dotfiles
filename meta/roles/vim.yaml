@@ -1,5 +1,9 @@
 - apt:
     - vim
 
+- defaults:
+    link:
+      create: true
+
 - link:
     ~/.vimrc: home_files/.vimrc
