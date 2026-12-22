@@ -75,6 +75,13 @@ def resolve_target(args: Any) -> Tuple[str, str, str, int]:
         if any(value is not None for value in explicit):
             fail("--pr-url cannot be combined with explicit target operands")
         parsed = urlparse(args.pr_url)
+        try:
+            port = parsed.port
+        except ValueError:
+            fail("invalid pull request URL")
+        if (parsed.username is not None or parsed.password is not None
+                or "@" in parsed.netloc or ":" in parsed.netloc or port is not None):
+            fail("invalid pull request URL")
         parts = parsed.path.strip("/").split("/")
         if (parsed.scheme != "https" or parsed.query or parsed.fragment
                 or not parsed.hostname or len(parts) != 4 or parts[2] != "pull"

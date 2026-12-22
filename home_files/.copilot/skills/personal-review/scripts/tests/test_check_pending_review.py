@@ -71,10 +71,26 @@ class PendingReviewTests(TemporaryDirectoryTestCase):
             env=fake_gh_environment(
                 self.calls, FAKE_REVIEWS="[]", FAKE_LOGIN="me"))
         self.assertEqual(result.returncode, 0, result.stderr)
+        uppercase_host = run_python_script(
+            SCRIPT, "--pr-url", "https://GitHub.com/o/r/pull/1",
+            "--expected-account", "me", "--gh", self.gh,
+            env=fake_gh_environment(
+                self.calls, FAKE_REVIEWS="[]", FAKE_LOGIN="me"))
+        self.assertEqual(uppercase_host.returncode, 0, uppercase_host.stderr)
         calls = self.calls.read_text()
         self.assertIn("--hostname ghe.example", calls)
         self.assertIn("/repos/o/r/pulls/12/reviews", calls)
-        for url in ("https://github.com/o/r/pull/0", "http://github.com/o/r/pull/1"):
+        invalid_urls = (
+            "https://github.com/o/r/pull/0",
+            "http://github.com/o/r/pull/1",
+            "https://github.com:8443/o/r/pull/1",
+            "https://github.com:443/o/r/pull/1",
+            "https://github.com:/o/r/pull/1",
+            "https://github.com:abc/o/r/pull/1",
+            "https://" + "user@github.com/o/r/pull/1",
+            "https://" + "user:pass@github.com/o/r/pull/1",
+        )
+        for url in invalid_urls:
             result = run_python_script(
                 SCRIPT, "--pr-url", url, "--expected-account", "me",
                 "--gh", self.gh, env=fake_gh_environment(self.calls))

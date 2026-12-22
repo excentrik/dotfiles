@@ -345,14 +345,15 @@ def read_worktree(repo: Path, relative: str,
                         repo, relative, index, None, object_directory,
                         alternate_object_directory, git_directory):
                     return None, "large binary blob skipped (> 1 MiB)", None
+                chunks = [data]
             else:
-                data = b""
+                chunks = []
             while True:
                 chunk = os.read(fd, 1024 * 1024)
                 if not chunk:
                     break
-                data += chunk
-            return data, "", stat.S_IMODE(st.st_mode)
+                chunks.append(chunk)
+            return b"".join(chunks), "", stat.S_IMODE(st.st_mode)
         finally:
             os.close(fd)
     except FileNotFoundError:
@@ -394,6 +395,8 @@ def worktree_commit_oid(repo: Path, relative: str) -> Optional[str]:
 
 def normalized_file_mode(mode: Optional[int]) -> Optional[int]:
     if mode is None:
+        return None
+    if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
         return None
     return 0o100755 if mode & 0o111 else 0o100644
 
@@ -655,6 +658,10 @@ def large_binary_paths(repo: Path, diff_arguments: Sequence[str],
         metadata = header[1:].split() if header.startswith(b":") else []
         if len(metadata) != 5:
             skipped[path] = "changed blob metadata unavailable; diff omitted"
+            continue
+        status = metadata[4]
+        if status.startswith(b"U"):
+            unassessed[path] = "unmerged index entries are unassessed"
             continue
         try:
             old_mode = int(metadata[0], 8)
@@ -1186,6 +1193,32 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
                         path, oid_detail))
                 if captured is None:
                     if gap not in ("missing worktree file", "worktree directory"):
+                        gaps.append("{}: {}".format(path, gap))
+                    continue
+                manifest.append({"path": path, "sha256": hashlib.sha256(captured).hexdigest(),
+                                 "bytes": len(captured)})
+                captured_path = write_exclusive(
+                    artifact, "captured-{}".format(len(manifest)), captured, 0o600)
+                manifest[-1]["captured_path"] = str(captured_path.resolve())
+                gap_detail = normalization_gap(
+                    repo, path, autocrlf, eol, captured, pinned_index,
+                    capture_object_directory, repository_object_directory,
+                    index_git_directory)
+                if gap_detail:
+                    gaps.append(gap_detail)
+                diff_counter += 1
+                sections.append(diff_no_index(
+                    repo, artifact, path, None, captured, "unstaged",
+                    diff_counter, None, captured_mode, captured_path))
+                continue
+            if indexed_mode == 0o120000:
+                captured, gap, captured_mode = read_worktree(
+                    repo, path, index_git_directory, index=pinned_index,
+                    object_directory=capture_object_directory,
+                    alternate_object_directory=repository_object_directory)
+                gaps.append("{}: indexed symlink change is unassessed".format(path))
+                if captured is None:
+                    if gap not in ("missing worktree file", "symlink or special file"):
                         gaps.append("{}: {}".format(path, gap))
                     continue
                 manifest.append({"path": path, "sha256": hashlib.sha256(captured).hexdigest(),

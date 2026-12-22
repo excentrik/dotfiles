@@ -291,6 +291,42 @@ class ExtractRemovedRulesTests(unittest.TestCase):
                     self.assertEqual((item["path"], item["start_line"]), (old_path, 7))
                     self.assertEqual(item["candidate_matches"][0]["path"], new_path)
 
+    def test_path_whitespace_and_mixed_quoted_rename_headers(self):
+        cases = (
+            ("trailing space with file headers",
+             file_diff(replacement(line=3), "a/policy.md ", "b/policy.md "),
+             "policy.md ", "policy.md "),
+            ("trailing space without file headers",
+             file_diff(replacement(line=3), "a/policy.md ", "b/policy.md ",
+                       headers=False),
+             "policy.md ", "policy.md "),
+            ("leading space", file_diff(
+                replacement(line=3), "a/ policy.md", "b/ policy.md"),
+             " policy.md", " policy.md"),
+            ("unquoted old and quoted new",
+             'diff --git a/old notes.md "b/caf\\303\\251.md"\n'
+             'rename from old notes.md\nrename to "caf\\303\\251.md"\n'
+             '--- a/old notes.md\n+++ "b/caf\\303\\251.md"\n'
+             + replacement(line=3),
+             "old notes.md", "café.md"),
+            ("quoted old and unquoted new",
+             'diff --git "a/caf\\303\\251.md" b/new notes.md\n'
+             'rename from "caf\\303\\251.md"\nrename to new notes.md\n'
+             '--- "a/caf\\303\\251.md"\n+++ b/new notes.md\n'
+             + replacement(line=3),
+             "café.md", "new notes.md"),
+        )
+        for name, diff, old_path, new_path in cases:
+            with self.subTest(case=name):
+                removed, added, _ = EXTRACTOR.parse_unified_diff(diff)
+                self.assertEqual(removed[0].path, old_path)
+                self.assertEqual(added[0].path, new_path)
+
+        mixed = build_report(cases[-2][1])
+        self.assertEqual(mixed["removed_items"][0]["path"], "old notes.md")
+        reverse = build_report(cases[-1][1])
+        self.assertEqual(reverse["removed_items"][0]["path"], "café.md")
+
     def test_hunk_content_is_not_mistaken_for_headers_or_end_of_hunk(self):
         with self.subTest(case="header-like content"):
             removed, added, _ = EXTRACTOR.parse_unified_diff(file_diff(

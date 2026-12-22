@@ -288,6 +288,44 @@ class SnapshotTests(TemporaryDirectoryTestCase):
         self.assertTrue(metadata["complete"])
         self.assertEqual(metadata["coverage_gaps"], [])
 
+    def test_mixed_quoted_renames_and_trailing_space_paths_reconcile(self):
+        patch = "@@ -1 +1 @@\n-old\n+new"
+        files = [
+            {"filename": "café.md", "previous_filename": "old notes.md",
+             "status": "renamed", "patch": patch},
+            {"filename": "new notes.md", "previous_filename": "café.md",
+             "status": "renamed", "patch": patch},
+            {"filename": "policy.md ", "status": "modified", "patch": patch},
+        ]
+        raw_diff = (
+            b'diff --git a/old notes.md "b/caf\\303\\251.md"\n'
+            b"similarity index 100%\nrename from old notes.md\n"
+            b'rename to "caf\\303\\251.md"\n'
+            b"@@ -1 +1 @@\n-old\n+new\n"
+            b'diff --git "a/caf\\303\\251.md" b/new notes.md\n'
+            b"similarity index 100%\n"
+            b'rename from "caf\\303\\251.md"\nrename to new notes.md\n'
+            b"@@ -1 +1 @@\n-old\n+new\n"
+            b"diff --git a/policy.md  b/policy.md \n"
+            b"@@ -1 +1 @@\n-old\n+new\n"
+        )
+        self.assertEqual(fetch_pr_snapshot.parse_diff_paths(raw_diff), [
+            ("old notes.md", "café.md"),
+            ("café.md", "new notes.md"),
+            ("policy.md ", "policy.md "),
+        ])
+        self.assertEqual(fetch_pr_snapshot._compare_gap(files, raw_diff), [])
+
+        assembled = b"".join(
+            fetch_pr_snapshot.patch_for_file(item) for item in files)
+        self.assertEqual(fetch_pr_snapshot._compare_gap(files, assembled), [])
+        self.assertIn(
+            b'diff --git a/old notes.md "b/caf\\303\\251.md"', assembled)
+        self.assertIn(
+            b'diff --git "a/caf\\303\\251.md" b/new notes.md', assembled)
+        self.assertIn(
+            b"diff --git a/policy.md  b/policy.md \n", assembled)
+
     def test_leading_space_paths_and_mismatched_rename_headers(self):
         leading_space_diff = (
             b"diff --git a/ name b/ name\n"

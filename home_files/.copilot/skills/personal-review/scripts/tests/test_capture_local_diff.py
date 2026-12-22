@@ -1101,6 +1101,26 @@ class CaptureTests(TemporaryDirectoryTestCase):
         metadata = json.loads(result.stdout)
         self.assertTrue(any("autocrlf" in gap for gap in metadata["coverage_gaps"]))
 
+    def test_indexed_symlink_replaced_by_identical_regular_file_is_visible(self):
+        link = self.repo / "link.txt"
+        link.symlink_to("target")
+        self.git("add", "link.txt")
+        self.git("commit", "-qm", "add symlink")
+        link.unlink()
+        link.write_bytes(b"target")
+
+        result = self.capture("local changes only", include_base=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        metadata = json.loads(result.stdout)
+        self.assertTrue(any(
+            "link.txt: indexed symlink change is unassessed" in gap
+            for gap in metadata["coverage_gaps"]))
+        self.assertIn("link.txt", {
+            entry["path"] for entry in metadata["captured_worktree"]})
+        output = (self.artifact / "capture.diff").read_bytes()
+        self.assertIn(b"diff --git a/link.txt b/link.txt\n", output)
+        self.assertIn(b"+target", output)
+
     def test_large_binary_worktree_files_are_skipped(self):
         binary_data = b"\x00" + b"x" * (1024 * 1024)
         (self.repo / "tracked.txt").write_bytes(binary_data)
@@ -1313,6 +1333,26 @@ class CaptureTests(TemporaryDirectoryTestCase):
         start = output.index(b"BEGIN LAYER: unstaged index-to-worktree")
         end = output.index(b"END LAYER: unstaged index-to-worktree")
         self.assertNotIn(b"tracked.txt", output[start:end])
+
+    def test_staged_only_unmerged_index_entries_are_coverage_gaps(self):
+        self.git("branch", "conflict-side")
+        self.git("checkout", "-q", "conflict-side")
+        (self.repo / "tracked.txt").write_bytes(b"side\n")
+        self.git("commit", "-qam", "side change")
+        self.git("checkout", "-q", "-")
+        (self.repo / "tracked.txt").write_bytes(b"main\n")
+        self.git("commit", "-qam", "main change")
+        merge = subprocess.run(
+            ["git", "-C", str(self.repo), "merge", "conflict-side"],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(merge.returncode, 0)
+
+        result = self.capture("staged only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        metadata = json.loads(result.stdout)
+        self.assertTrue(any(
+            "tracked.txt: unmerged index entries are unassessed" in gap
+            for gap in metadata["coverage_gaps"]), metadata["coverage_gaps"])
 
 
 if __name__ == "__main__":

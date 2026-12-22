@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from extract_removed_rules import (GIT_NEW_PATH_PREFIXES, ExtractError,
-                                   _decode_quoted_path, _take_git_path_token,
-                                   _take_quoted_path, parse_rename_path)
+                                   _decode_quoted_path, _take_quoted_path,
+                                   parse_rename_path)
 from pr_common import (TargetError, exclusive_write, fail, gh_call,
                        quote_git_path, resolve_target, validate_artifact_dir)
 
@@ -37,28 +37,35 @@ def parse_diff_paths(diff: bytes) -> List[Tuple[str, str]]:
 
 
 def _parse_diff_header_paths(line: str) -> Optional[Tuple[str, str]]:
+    if not line.startswith("diff --git "):
+        raise ExtractError("malformed unified-diff git header")
     remainder = line[len("diff --git "):]
     if remainder.startswith('"'):
-        old_part, remainder = _take_quoted_path(remainder)
-        remainder = remainder.lstrip()
-        if remainder.startswith('"'):
-            new_part, trailing = _take_quoted_path(remainder)
-            if trailing.strip():
+        old_part, remaining = _take_quoted_path(remainder)
+        if not remaining.startswith(" "):
+            raise ExtractError("malformed unified-diff git header")
+        new_remainder = remaining[1:]
+        if new_remainder.startswith('"'):
+            new_part, trailing = _take_quoted_path(new_remainder)
+            if trailing:
                 raise ExtractError("malformed unified-diff git header")
         else:
-            new_part = remainder
+            new_part = new_remainder
     elif '"' in remainder:
-        old_part, remainder = _take_git_path_token(remainder)
-        new_part, trailing = _take_quoted_path(remainder.lstrip())
-        if trailing.strip():
+        quote_index = remainder.index('"')
+        if quote_index == 0 or remainder[quote_index - 1] != " ":
             raise ExtractError("malformed unified-diff git header")
-    elif len(remainder.split()) > 2:
-        return _identical_unquoted_pair(remainder)
+        old_part = remainder[:quote_index - 1]
+        new_part, trailing = _take_quoted_path(remainder[quote_index:])
+        if trailing:
+            raise ExtractError("malformed unified-diff git header")
     else:
-        old_part, remainder = _take_git_path_token(remainder)
-        new_part, remainder = _take_git_path_token(remainder)
-        if remainder.strip():
+        separators = remainder.count(" ")
+        if separators == 0:
             raise ExtractError("malformed unified-diff git header")
+        if separators > 1:
+            return _identical_unquoted_pair(remainder)
+        old_part, new_part = remainder.split(" ")
 
     return (_decode_diff_path(old_part, "a/"),
             _decode_diff_path(new_part, "b/"))
@@ -72,8 +79,13 @@ def _identical_unquoted_pair(value: str) -> Optional[Tuple[str, str]]:
         while (split_at := value.find(separator, offset)) >= 0:
             old_path = value[:split_at]
             new_path = prefix + value[split_at + len(separator):]
-            if old_path.startswith("a/") and old_path[2:] == new_path[len(prefix):]:
-                paths.add(old_path[2:])
+            try:
+                old_name = _decode_diff_path(old_path, "a/")
+                new_name = _decode_diff_path(new_path, prefix)
+            except ExtractError:
+                old_name = new_name = None
+            if old_name is not None and old_name == new_name:
+                paths.add(old_name)
             offset = split_at + 1
     path = next(iter(paths)) if len(paths) == 1 else None
     return (path, path) if path is not None else None

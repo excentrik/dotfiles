@@ -203,7 +203,6 @@ def _decode_quoted_path(value: str) -> str:
 
 def parse_header_path(value: str) -> Optional[str]:
     """Decode a unified-diff file header, including Git-quoted paths."""
-    value = value.strip()
     if value.startswith('"'):
         value = _decode_quoted_path(value)
     else:
@@ -220,14 +219,13 @@ def parse_rename_path(value: str) -> Optional[str]:
     return value or None
 
 
-def _take_git_path_token(value: str) -> Tuple[str, str]:
-    value = value.lstrip()
-    if value.startswith('"'):
-        return _take_quoted_path(value)
-    match = re.match(r"\S+", value)
-    if match is None:
+def _decode_git_diff_path(value: str, prefixes: Tuple[str, ...]) -> str:
+    path = _decode_quoted_path(value) if value.startswith('"') else value
+    if path == "/dev/null":
+        return path
+    if not path.startswith(prefixes) or path[2:] == "":
         fail("malformed unified-diff git header")
-    return match.group(0), value[match.end():]
+    return path[2:]
 
 
 def _identical_unquoted_path(value: str) -> Optional[str]:
@@ -237,8 +235,14 @@ def _identical_unquoted_path(value: str) -> Optional[str]:
         separator = " " + prefix
         offset = 0
         while (split_at := value.find(separator, offset)) >= 0:
-            old_path = parse_header_path(value[:split_at])
-            new_path = parse_header_path(prefix + value[split_at + len(separator):].strip())
+            try:
+                old_path = _decode_git_diff_path(
+                    value[:split_at], GIT_PATH_PREFIXES)
+                new_path = _decode_git_diff_path(
+                    prefix + value[split_at + len(separator):],
+                    GIT_NEW_PATH_PREFIXES)
+            except ExtractError:
+                old_path = new_path = None
             if old_path is not None and old_path == new_path:
                 paths.add(old_path)
             offset = split_at + 1
@@ -249,19 +253,37 @@ def parse_git_diff_paths(line: str) -> Tuple[Optional[str], Optional[str]]:
     """Read both paths from a diff --git header as fallback file paths."""
     if not line.startswith("diff --git "):
         fail("malformed unified-diff git header")
-    remainder = line[len("diff --git "):].strip()
-    if '"' not in remainder and len(remainder.split()) > 2:
-        path = _identical_unquoted_path(remainder)
-        return path, path
+    remainder = line[len("diff --git "):]
+    if remainder.startswith('"'):
+        old_part, remaining = _take_quoted_path(remainder)
+        if not remaining.startswith(" "):
+            fail("malformed unified-diff git header")
+        new_remainder = remaining[1:]
+        if new_remainder.startswith('"'):
+            new_part, trailing = _take_quoted_path(new_remainder)
+            if trailing:
+                fail("malformed unified-diff git header")
+        else:
+            new_part = new_remainder
+    elif '"' in remainder:
+        quote_index = remainder.index('"')
+        if quote_index == 0 or remainder[quote_index - 1] != " ":
+            fail("malformed unified-diff git header")
+        old_part = remainder[:quote_index - 1]
+        new_part, trailing = _take_quoted_path(remainder[quote_index:])
+        if trailing:
+            fail("malformed unified-diff git header")
+    else:
+        separators = remainder.count(" ")
+        if separators == 0:
+            fail("malformed unified-diff git header")
+        if separators > 1:
+            path = _identical_unquoted_path(remainder)
+            return path, path
+        old_part, new_part = remainder.split(" ")
 
-    old_token, remaining = _take_git_path_token(remainder)
-    new_token, remaining = _take_git_path_token(remaining)
-    if remaining.strip():
-        fail("malformed unified-diff git header")
-    old_path = parse_header_path(old_token)
-    new_path = parse_header_path(new_token)
-    if old_path is None or new_path is None:
-        fail("malformed unified-diff git header")
+    old_path = _decode_git_diff_path(old_part, GIT_PATH_PREFIXES)
+    new_path = _decode_git_diff_path(new_part, GIT_NEW_PATH_PREFIXES)
     return old_path, new_path
 
 
