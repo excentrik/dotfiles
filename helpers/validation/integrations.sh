@@ -365,19 +365,21 @@ check_copilot_setup_volta_bootstraps_node() {
   local tmp_bin
   local output
 
-  tmp_home="$(mktemp -d)"
-  tmp_bin="$(mktemp -d)"
+  tmp_home="$(validation_workspace copilot-volta-home)"
+  tmp_bin="$(validation_workspace copilot-volta-bin)"
 
   cat > "${tmp_bin}/volta" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 
+volta_bin="${VOLTA_HOME:-${HOME}/.volta}/bin"
+
 case "${1:-}" in
   install)
     case "${2:-}" in
       node@24)
-        mkdir -p "${HOME}/.volta/bin"
-        cat > "${HOME}/.volta/bin/node" <<'NODE'
+        mkdir -p "${volta_bin}"
+        cat > "${volta_bin}/node" <<'NODE'
 #!/usr/bin/env bash
 if [ "${1:-}" = "-p" ]; then
   printf '24\n'
@@ -385,26 +387,47 @@ else
   printf 'v24.0.0\n'
 fi
 NODE
-        chmod +x "${HOME}/.volta/bin/node"
+        chmod +x "${volta_bin}/node"
         ;;
       @github/copilot)
-        if ! command -v node >/dev/null 2>&1; then
-          echo "error: Node is not available." >&2
+        if [ "$(node -p 'process.versions.node.split(".")[0]')" != "24" ]; then
+          echo "error: Node 24 is not available." >&2
           exit 1
         fi
-        cat > "${HOME}/.volta/bin/copilot" <<'COPILOT'
+        cat > "${volta_bin}/copilot" <<'COPILOT'
 #!/usr/bin/env bash
 if [ "${1:-}" = "--version" ]; then
   printf 'GitHub Copilot CLI 1.0.80\n'
 fi
 COPILOT
-        chmod +x "${HOME}/.volta/bin/copilot"
+        chmod +x "${volta_bin}/copilot"
         ;;
     esac
     ;;
 esac
 SH
   chmod +x "${tmp_bin}/volta"
+  cat > "${tmp_bin}/node" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-p" ]; then
+  printf '20\n'
+else
+  printf 'v20.0.0\n'
+fi
+SH
+  chmod +x "${tmp_bin}/node"
+  cat > "${tmp_bin}/copilot" <<'SH'
+#!/usr/bin/env bash
+echo "Cannot find GitHub Copilot CLI" >&2
+exit 1
+SH
+  chmod +x "${tmp_bin}/copilot"
+  cat > "${tmp_bin}/npm" <<'SH'
+#!/usr/bin/env bash
+echo "error: unexpected npm fallback" >&2
+exit 1
+SH
+  chmod +x "${tmp_bin}/npm"
   cat > "${tmp_bin}/curl" <<'SH'
 #!/usr/bin/env bash
 exit 1
@@ -416,28 +439,24 @@ SH
     HOME="${tmp_home}" \
     VOLTA_HOME="${tmp_home}/.volta" \
     PATH="${tmp_bin}:/usr/bin:/bin" \
+    DOTFILES_COPILOT_IMPECCABLE=0 \
     helpers/copilot_setup.sh 2>&1
   )"; then
     echo "${output}" >&2
-    rm -rf "${tmp_home}" "${tmp_bin}"
     return 1
   fi
 
   if ! printf '%s\n' "${output}" | grep -q 'GitHub Copilot CLI is in PATH'; then
     echo "Expected Copilot setup to finish after Volta provisions Node.js." >&2
     echo "${output}" >&2
-    rm -rf "${tmp_home}" "${tmp_bin}"
     return 1
   fi
 
   if ! [ -x "${tmp_home}/.volta/bin/node" ]; then
     echo "Expected Volta to provision the Node.js shim." >&2
     echo "${output}" >&2
-    rm -rf "${tmp_home}" "${tmp_bin}"
     return 1
   fi
-
-  rm -rf "${tmp_home}" "${tmp_bin}"
 }
 check_copilot_settings_enable_experimental() {
   status "Checking Copilot settings enable experimental mode"
@@ -746,6 +765,7 @@ SH
   if ! output="$(
     env -u COPILOT_HOME \
     HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
     PATH="${tmp_bin}:${PATH}" \
     helpers/copilot_setup.sh 2>&1
   )"; then
@@ -774,6 +794,7 @@ PY
   if ! output="$(
     env -u COPILOT_HOME \
     HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
     PATH="${tmp_bin}:${PATH}" \
     helpers/copilot_setup.sh 2>&1
   )"; then
@@ -829,6 +850,7 @@ SH
 
   if ! env -u COPILOT_HOME \
     HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
     PATH="${tmp_bin}:${PATH}" \
     helpers/copilot_setup.sh >/dev/null 2>&1; then
     echo "Expected Copilot setup to install repository-managed skills." >&2
@@ -883,6 +905,7 @@ SH
 
   if ! env -u COPILOT_HOME \
     HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
     PATH="${tmp_bin}:${PATH}" \
     DOTFILES_COPILOT_IMPECCABLE=0 \
     helpers/copilot_setup.sh >/dev/null 2>&1; then
@@ -958,6 +981,7 @@ SH
   if ! output="$(
     env -u COPILOT_HOME -u DOTFILES_COPILOT_IMPECCABLE \
     HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
     PATH="${tmp_bin}:${PATH}" \
     helpers/copilot_setup.sh 2>&1
   )"; then
@@ -973,6 +997,7 @@ SH
   if ! output="$(
     env -u COPILOT_HOME -u DOTFILES_COPILOT_IMPECCABLE \
     HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
     PATH="${tmp_bin}:${PATH}" \
     helpers/copilot_setup.sh 2>&1
   )"; then
@@ -991,6 +1016,7 @@ SH
   if ! output="$(
     env -u COPILOT_HOME \
     HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
     PATH="${tmp_bin}:${PATH}" \
     DOTFILES_COPILOT_IMPECCABLE=0 \
     helpers/copilot_setup.sh 2>&1
@@ -1015,10 +1041,13 @@ check_copilot_wrapper_supports_experimental_opt_out() {
   local fake_bin
   local output
   local resolved
+  local volta_bin
+  local shim_path
 
   tmp_home="$(validation_workspace copilot-wrapper)"
   fake_bin="${tmp_home}/.local/bin"
-  mkdir -p "${tmp_home}/bin" "${fake_bin}"
+  volta_bin="${tmp_home}/.volta/bin"
+  mkdir -p "${tmp_home}/bin" "${fake_bin}" "${volta_bin}"
   ln -s "${BASE_DIR}/home_files/bin/copilot" "${tmp_home}/bin/copilot"
 
   cat > "${fake_bin}/copilot" <<'SH'
@@ -1027,40 +1056,68 @@ printf '%s\n' "$*"
 SH
   chmod +x "${fake_bin}/copilot"
 
-  resolved="$(HOME="${tmp_home}" PATH="/usr/bin:/bin" bash -c 'source "$1"; command -v copilot' _ "${BASE_DIR}/home_files/.path")"
+  cat > "${volta_bin}/copilot" <<'SH'
+#!/usr/bin/env bash
+printf 'volta-copilot\n%s\n' "${PATH}"
+SH
+  chmod +x "${volta_bin}/copilot"
+
+  resolved="$(HOME="${tmp_home}" VOLTA_HOME="${tmp_home}/.volta" PATH="/usr/bin:/bin" bash -c 'source "$1"; command -v copilot' _ "${BASE_DIR}/home_files/.path")"
   if [ "${resolved}" != "${tmp_home}/bin/copilot" ]; then
     echo "Expected ~/bin/copilot to precede ~/.local/bin/copilot; resolved: ${resolved}" >&2
     rm -rf "${tmp_home}"
     return 1
   fi
 
-  output="$(HOME="${tmp_home}" PATH="${tmp_home}/bin:${fake_bin}:/usr/bin:/bin" "${tmp_home}/bin/copilot" status)"
+  output="$(HOME="${tmp_home}" VOLTA_HOME="${tmp_home}/.volta" PATH="${tmp_home}/bin:${fake_bin}:/usr/bin:/bin" "${tmp_home}/bin/copilot" status)"
   if [ "${output}" != "status" ]; then
     echo "Expected Copilot wrapper to rely on settings for experimental mode; got: ${output}" >&2
     rm -rf "${tmp_home}"
     return 1
   fi
 
-  output="$(HOME="${tmp_home}" PATH="${tmp_home}/bin:${fake_bin}:/usr/bin:/bin" "${tmp_home}/bin/copilot" --no-experimental status)"
+  output="$(HOME="${tmp_home}" VOLTA_HOME="${tmp_home}/.volta" PATH="${tmp_home}/bin:${fake_bin}:/usr/bin:/bin" "${tmp_home}/bin/copilot" --no-experimental status)"
   if [ "${output}" != "--no-experimental status" ]; then
     echo "Expected Copilot wrapper to preserve --no-experimental opt-out; got: ${output}" >&2
     rm -rf "${tmp_home}"
     return 1
   fi
 
-  output="$(HOME="${tmp_home}" PATH="${tmp_home}/bin:${fake_bin}:/usr/bin:/bin" DOTFILES_COPILOT_EXPERIMENTAL=0 "${tmp_home}/bin/copilot" status)"
+  output="$(HOME="${tmp_home}" VOLTA_HOME="${tmp_home}/.volta" PATH="${tmp_home}/bin:${fake_bin}:/usr/bin:/bin" DOTFILES_COPILOT_EXPERIMENTAL=0 "${tmp_home}/bin/copilot" status)"
   if [ "${output}" != "--no-experimental status" ]; then
     echo "Expected DOTFILES_COPILOT_EXPERIMENTAL=0 to pass --no-experimental; got: ${output}" >&2
     rm -rf "${tmp_home}"
     return 1
   fi
 
-  output="$(HOME="${tmp_home}" PATH="${tmp_home}/bin:${fake_bin}:/usr/bin:/bin" DOTFILES_COPILOT_EXPERIMENTAL=0 "${tmp_home}/bin/copilot" --experimental status)"
+  output="$(HOME="${tmp_home}" VOLTA_HOME="${tmp_home}/.volta" PATH="${tmp_home}/bin:${fake_bin}:/usr/bin:/bin" DOTFILES_COPILOT_EXPERIMENTAL=0 "${tmp_home}/bin/copilot" --experimental status)"
   if [ "${output}" != "--experimental status" ]; then
     echo "Expected explicit --experimental to override DOTFILES_COPILOT_EXPERIMENTAL=0; got: ${output}" >&2
     rm -rf "${tmp_home}"
     return 1
   fi
+
+  rm -rf "${fake_bin}"
+  output="$(HOME="${tmp_home}" VOLTA_HOME="${tmp_home}/.volta" PATH="${tmp_home}/bin:/usr/bin:/bin" "${tmp_home}/bin/copilot")"
+  if [ "$(printf '%s\n' "${output}" | head -1)" != "volta-copilot" ]; then
+    echo "Expected the Volta-only Copilot shim to run; got: ${output}" >&2
+    return 1
+  fi
+  shim_path="$(printf '%s\n' "${output}" | sed -n '2p')"
+  case ":${shim_path}:" in
+    *":${volta_bin}:"*) ;;
+    *)
+      echo "Expected Volta's Copilot shim to be present in PATH; got: ${output}" >&2
+      return 1
+      ;;
+  esac
+  case "${shim_path}" in
+    *":${volta_bin}") ;;
+    *)
+      echo "Expected Volta's Copilot shim to be appended to PATH; got: ${output}" >&2
+      return 1
+      ;;
+  esac
 
   rm -rf "${tmp_home}"
 }

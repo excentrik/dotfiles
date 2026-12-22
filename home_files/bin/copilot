@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+volta_bin="${VOLTA_HOME:-${HOME}/.volta}/bin"
 local_node_bin="${HOME}/.local/node-v24/bin"
 if [ -d "${local_node_bin}" ]; then
   PATH="${local_node_bin}:${PATH}"
@@ -40,6 +41,12 @@ find_real_copilot() {
     return 0
   done
 
+  candidate="${volta_bin}/copilot"
+  if [ -x "${candidate}" ]; then
+    printf '%s\n' "${candidate}"
+    return 0
+  fi
+
   candidate="${HOME}/.local/bin/copilot"
   if [ -x "${candidate}" ]; then
     printf '%s\n' "${candidate}"
@@ -53,6 +60,14 @@ real_copilot="$(find_real_copilot || true)"
 if [ -z "${real_copilot}" ]; then
   echo "error: real 'copilot' command not found after ${HOME}/bin on PATH." >&2
   exit 127
+fi
+
+if [ "${real_copilot}" = "${volta_bin}/copilot" ]; then
+  case ":${PATH}:" in
+    *":${volta_bin}:"*) ;;
+    *) PATH="${PATH}:${volta_bin}" ;;
+  esac
+  export PATH
 fi
 
 if is_experimental_default_disabled && ! has_experimental_arg "$@"; then
