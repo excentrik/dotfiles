@@ -51,6 +51,10 @@ class CaptureTests(TemporaryDirectoryTestCase):
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
         return result.stdout.decode().strip()
 
+    def git_info_path(self, name):
+        path = Path(self.git("rev-parse", "--git-path", "info/" + name))
+        return path if path.is_absolute() else self.repo / path
+
     def capture(self, mode="all local content", merge=None, output="capture.diff",
                 artifact=None, include_base=True, base=None, expected_head=None):
         arguments = ["--repo", self.repo, "--expected-head",
@@ -479,6 +483,69 @@ class CaptureTests(TemporaryDirectoryTestCase):
         self.assertNotIn(b"x" * 100, output)
         self.assertTrue(any("large-info.txt" in gap and "large binary blob" in gap
                             for gap in metadata["coverage_gaps"]))
+
+    def test_symlinked_info_exclude_preserves_untracked_exclusion(self):
+        exclude_path = self.git_info_path("exclude")
+        exclude_path.unlink(missing_ok=True)
+        external_exclude = self.root / "external-exclude"
+        external_exclude.write_text("secret-local.txt\n")
+        exclude_path.symlink_to(external_exclude)
+        (self.repo / "secret-local.txt").write_text("private local content\n")
+
+        result = self.capture()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        metadata = json.loads(result.stdout)
+        output = (self.artifact / "capture.diff").read_bytes()
+        self.assertNotIn("secret-local.txt", metadata["untracked"])
+        self.assertNotIn(b"secret-local.txt", output)
+        self.assertNotIn(b"private local content", output)
+
+    def test_symlinked_info_attributes_skip_large_binary_in_local_modes(self):
+        attributes_path = self.git_info_path("attributes")
+        attributes_path.unlink(missing_ok=True)
+        external_attributes = self.root / "external-attributes"
+        external_attributes.write_text("*.binattr binary\n")
+        attributes_path.symlink_to(external_attributes)
+        large_file = self.repo / "large.binattr"
+        large_file.write_bytes(b"x" * (1024 * 1024 + 1))
+        self.git("add", "large.binattr")
+        self.git("commit", "-qm", "add large attributed text")
+
+        for mode, output_name, artifact_name in (
+                ("commits only", "symlink-attributes-commits.diff",
+                 "symlink-attributes-commits-artifacts"),
+                ("all local content", "symlink-attributes-all.diff",
+                 "symlink-attributes-all-artifacts")):
+            with self.subTest(mode=mode):
+                artifact = make_private_directory(self.root / artifact_name)
+                result = self.capture(mode, output=output_name, artifact=artifact)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                metadata = json.loads(result.stdout)
+                self.assertTrue(any(
+                    "large.binattr" in gap
+                    and "large binary blob skipped (> 1 MiB)" in gap
+                    for gap in metadata["coverage_gaps"]), metadata["coverage_gaps"])
+
+    def test_broken_info_exclude_fails_closed_for_worktree_capture(self):
+        exclude_path = self.git_info_path("exclude")
+        exclude_path.unlink(missing_ok=True)
+        exclude_path.symlink_to(self.root / "missing-exclude")
+
+        result = self.capture("all local content", output="broken-exclude.diff")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unable to isolate Git exclude rules", result.stderr)
+
+    def test_broken_info_attributes_fails_closed_for_commits_only(self):
+        attributes_path = self.git_info_path("attributes")
+        attributes_path.unlink(missing_ok=True)
+        attributes_path.symlink_to(self.root / "missing-attributes")
+
+        result = self.capture("commits only", output="broken-attributes.diff")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unable to isolate Git attribute rules", result.stderr)
 
     def test_large_text_worktree_files_with_binary_attributes_are_skipped(self):
         tracked = self.repo / "large-tracked.txt"

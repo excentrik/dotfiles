@@ -198,6 +198,56 @@ def cleanup_capture_support(items: List[Tuple[Path, Path]]) -> None:
             fail("unable to remove capture support directory: {}".format(exc))
 
 
+def _write_isolated_git_info_file(git_directory: Path, name: str, data: bytes) -> None:
+    info_directory = git_directory / "info"
+    info_directory.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(info_directory, 0o700)
+    destination_fd = os.open(
+        info_directory / name,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600)
+    try:
+        os.fchmod(destination_fd, 0o600)
+        remaining = memoryview(data)
+        while remaining:
+            written = os.write(destination_fd, remaining)
+            remaining = remaining[written:]
+    finally:
+        os.close(destination_fd)
+
+
+def _isolate_git_info_file(repo: Path, git_directory: Path,
+                           name: str, label: str) -> None:
+    source_text = run_git(
+        repo, ["rev-parse", "--git-path", "info/" + name]
+    ).stdout.decode("utf-8", "surrogateescape").strip()
+    source_path = Path(source_text)
+    if not source_path.is_absolute():
+        source_path = repo / source_path
+    if not os.path.lexists(source_path):
+        return
+
+    try:
+        source_fd = os.open(
+            source_path,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            st = os.fstat(source_fd)
+            if not stat.S_ISREG(st.st_mode):
+                fail("unable to isolate Git {} rules: not a regular file".format(label))
+            chunks = []
+            while True:
+                chunk = os.read(source_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            _write_isolated_git_info_file(git_directory, name, b"".join(chunks))
+        finally:
+            os.close(source_fd)
+    except OSError as exc:
+        fail("unable to isolate Git {} rules: {}".format(label, exc))
+
+
 def create_isolated_index_git_directory(repo: Path,
                                         support_directory: Path,
                                         include_index_metadata: bool = True) -> Path:
@@ -270,33 +320,9 @@ def create_isolated_index_git_directory(repo: Path,
                 except OSError as exc:
                     fail("unable to isolate split-index metadata: {}".format(exc))
 
-        exclude = run_git(
-            repo, ["rev-parse", "--git-path", "info/exclude"]).stdout.decode().strip()
-        exclude_path = Path(exclude)
-        if not exclude_path.is_absolute():
-            exclude_path = repo / exclude_path
-        if exclude_path.is_file() and not exclude_path.is_symlink():
-            info_directory = git_directory / "info"
-            info_directory.mkdir(mode=0o700, exist_ok=True)
-            try:
-                shutil.copyfile(exclude_path, info_directory / "exclude")
-                os.chmod(info_directory / "exclude", 0o600)
-            except OSError as exc:
-                fail("unable to isolate Git exclude rules: {}".format(exc))
+        _isolate_git_info_file(repo, git_directory, "exclude", "exclude")
 
-    attributes = run_git(
-        repo, ["rev-parse", "--git-path", "info/attributes"]).stdout.decode().strip()
-    attributes_path = Path(attributes)
-    if not attributes_path.is_absolute():
-        attributes_path = repo / attributes_path
-    if attributes_path.is_file() and not attributes_path.is_symlink():
-        info_directory = git_directory / "info"
-        info_directory.mkdir(mode=0o700, exist_ok=True)
-        try:
-            shutil.copyfile(attributes_path, info_directory / "attributes")
-            os.chmod(info_directory / "attributes", 0o600)
-        except OSError as exc:
-            fail("unable to isolate Git attribute rules: {}".format(exc))
+    _isolate_git_info_file(repo, git_directory, "attributes", "attribute")
     return git_directory
 
 
