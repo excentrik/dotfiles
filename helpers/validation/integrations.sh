@@ -408,6 +408,10 @@ NODE
           echo "error: Volta's Node.js is not supported." >&2
           exit 1
         fi
+        if [ "${FAKE_VOLTA_COPILOT_INSTALL_FAIL:-0}" = "1" ]; then
+          echo "error: simulated Volta Copilot install failure." >&2
+          exit 1
+        fi
         cat > "${volta_bin}/copilot" <<'COPILOT'
 #!/usr/bin/env bash
 if [ "${1:-}" = "--version" ]; then
@@ -567,8 +571,104 @@ SH
     return 1
   fi
 
+  copilot_setup_volta_cli_failure_fixture "${tmp_home}" "${tmp_bin}"
+  copilot_setup_volta_cli_failure_fails_closed \
+    "${tmp_home}" "${tmp_bin}" "${operation_log}" "${npm_log}"
+
   rm -rf "${tmp_home}" "${tmp_bin}"
 }
+
+copilot_setup_volta_cli_failure_fixture() {
+  local tmp_home="$1"
+  local tmp_bin="$2"
+
+  rm -f "${tmp_home}/.local/bin/node" "${tmp_home}/.local/bin/npm"
+  rm -rf "${tmp_home}/.local/node-v24"
+  cat > "${tmp_home}/.volta/bin/node" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-p" ]; then
+  printf '24\n'
+else
+  printf 'v24.0.0\n'
+fi
+SH
+  chmod +x "${tmp_home}/.volta/bin/node"
+  cat > "${tmp_bin}/node" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-p" ]; then
+  printf '20\n'
+else
+  printf 'v20.0.0\n'
+fi
+SH
+  chmod +x "${tmp_bin}/node"
+  cat > "${tmp_bin}/npm" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${HOME}/npm-operations.log"
+exit 1
+SH
+  chmod +x "${tmp_bin}/npm"
+}
+
+copilot_setup_volta_cli_failure_fails_closed() {
+  local tmp_home="$1"
+  local tmp_bin="$2"
+  local operation_log="$3"
+  local npm_log="$4"
+  local output
+
+  : > "${operation_log}"
+  : > "${npm_log}"
+
+  if [ -e "${tmp_home}/.local/bin/node" ] ||
+    [ -e "${tmp_home}/.local/node-v24" ]; then
+    echo "Expected no local Node.js runtime before testing a failed Volta install." >&2
+    return 1
+  fi
+
+  if output="$(
+    env -u COPILOT_HOME \
+    HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
+    PATH="${tmp_bin}:/usr/bin:/bin" \
+    FAKE_VOLTA_COPILOT_INSTALL_FAIL=1 \
+    DOTFILES_COPILOT_IMPECCABLE=0 \
+    helpers/copilot_setup.sh 2>&1
+  )"; then
+    echo "Expected Copilot setup to fail closed after Volta installation failure and unsupported system Node.js." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  copilot_setup_volta_cli_failure_assertions \
+    "${output}" "${operation_log}" "${npm_log}"
+}
+
+copilot_setup_volta_cli_failure_assertions() {
+  local output="$1"
+  local operation_log="$2"
+  local npm_log="$3"
+
+  if [ "$(cat "${operation_log}")" != "@github/copilot" ]; then
+    echo "Expected Volta to attempt the Copilot CLI install." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  if [ -s "${npm_log}" ]; then
+    echo "Expected npm not to run with the unsupported system Node.js." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  if ! printf '%s\n' "${output}" |
+    grep -Fq "error: Node.js 24+ is required to install GitHub Copilot CLI with npm."; then
+    echo "Expected the Node.js 24+ requirement error after fallback provisioning failed." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+}
+
 check_copilot_settings_enable_experimental() {
   status "Checking Copilot settings enable experimental mode"
 
@@ -1428,16 +1528,41 @@ JSON
   if ! "${VALIDATE_PYTHON}" \
     - \
     "${BASE_DIR}/home_files/.claude/settings.json" \
-    "${tmp_home}/.claude/settings.json" <<'PY'
+    "${tmp_home}/.claude/settings.json" \
+    "${BASE_DIR}/helpers/claude_setup.sh" <<'PY'
 import json
+import re
 import sys
 
-source_path, target_path = sys.argv[1], sys.argv[2]
+source_path, target_path, helper_path = sys.argv[1:4]
 
 with open(source_path, "r", encoding="utf-8") as source_file:
     source = json.load(source_file)
 with open(target_path, "r", encoding="utf-8") as target_file:
     target = json.load(target_file)
+with open(helper_path, "r", encoding="utf-8") as helper_file:
+    helper_text = helper_file.read()
+
+status_command = source.get("statusLine", {}).get("command")
+if not isinstance(status_command, str) or not re.fullmatch(
+    r"bunx -y ccstatusline@\d+\.\d+\.\d+", status_command
+):
+    raise SystemExit("expected Claude statusLine.command to pin an exact ccstatusline semver")
+
+help_match = re.search(
+    r"print_bunx_help\(\)\s*\{.*?<<'HELP'\n(.*?)\nHELP",
+    helper_text,
+    re.DOTALL,
+)
+if help_match is None:
+    raise SystemExit("expected Claude setup to define its bunx guidance")
+command_match = re.search(
+    r"^\s*(bunx -y ccstatusline@\S+)\s*$",
+    help_match.group(1),
+    re.MULTILINE,
+)
+if command_match is None or command_match.group(1) != status_command:
+    raise SystemExit("expected Claude setup bunx guidance to match the pinned status-line command")
 
 if target.get("enabledPlugins") != {"existing-plugin@example-marketplace": True}:
     raise SystemExit("expected existing enabledPlugins to be preserved")

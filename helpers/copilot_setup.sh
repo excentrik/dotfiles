@@ -454,6 +454,22 @@ warn_unsupported_node() {
     echo "warning: GitHub Copilot CLI requires Node.js ${COPILOT_MIN_NODE_MAJOR} or newer; Node.js was not found. Installing a local Node.js ${COPILOT_MIN_NODE_MAJOR}.x runtime..." >&2
 }
 
+ensure_non_volta_supported_node() {
+    if activate_local_node_install &&
+        is_supported_node_major "$(node_major_version)"; then
+        return 0
+    fi
+
+    warn_unsupported_node
+
+    if install_local_node_for_copilot &&
+        is_supported_node_major "$(node_major_version)"; then
+        return 0
+    fi
+
+    return 1
+}
+
 ensure_supported_node() {
     prepend_volta_bin
     prepend_local_node_bin
@@ -467,15 +483,7 @@ ensure_supported_node() {
         return 0
     fi
 
-    if activate_local_node_install &&
-        is_supported_node_major "$(node_major_version)"; then
-        return 0
-    fi
-
-    warn_unsupported_node
-
-    if install_local_node_for_copilot &&
-        is_supported_node_major "$(node_major_version)"; then
+    if ensure_non_volta_supported_node; then
         return 0
     fi
 
@@ -531,6 +539,13 @@ install_copilot_cli() {
         remove_volta_bin
         prepend_local_node_bin
         hash -r
+
+        if ! is_supported_node_major "$(node_major_version)" &&
+            { ! ensure_non_volta_supported_node ||
+                ! is_supported_node_major "$(node_major_version)"; }; then
+            echo "error: Node.js ${COPILOT_MIN_NODE_MAJOR}+ is required to install GitHub Copilot CLI with npm." >&2
+            return 1
+        fi
     fi
 
     if ! command -v npm >/dev/null 2>&1; then

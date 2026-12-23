@@ -230,7 +230,7 @@ This conditional `~/.gitconfig` preservation is intentionally implemented in `he
 
 ## Claude configuration
 
-The `claude` role copies shared Claude Code defaults from `home_files/.claude/settings.json` into `~/.claude/settings.json` only when the local file is missing or still points at the old repo-managed symlink. `helpers/claude_setup.sh` merges missing safe defaults such as `permissions.deny`, `env`, and `statusLine` into `~/.claude/settings.json` while preserving user customizations. It also installs the default `~/.config/ccstatusline/settings.json` used by `bunx -y ccstatusline@latest`.
+The `claude` role copies shared Claude Code defaults from `home_files/.claude/settings.json` into `~/.claude/settings.json` only when the local file is missing or still points at the old repo-managed symlink. `helpers/claude_setup.sh` merges missing safe defaults such as `permissions.deny`, `env`, and `statusLine` into `~/.claude/settings.json` while preserving user customizations. It also installs the default `~/.config/ccstatusline/settings.json` used by `bunx -y ccstatusline@2.2.34`.
 
 Do not commit Claude credentials, project/session history, generated skills, plugin caches, telemetry, paste cache, local settings, or other generated state from `~/.claude` or `~/.claude.json`.
 

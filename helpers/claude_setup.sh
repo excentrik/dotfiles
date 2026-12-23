@@ -40,7 +40,7 @@ print_bunx_help() {
     cat >&2 <<'HELP'
 warning: 'bunx' not found. Claude is configured to use:
 
-  bunx -y ccstatusline@latest
+  bunx -y ccstatusline@2.2.34
 
 Install Bun before using the shared Claude status line:
   - macOS: ./install-role bun
