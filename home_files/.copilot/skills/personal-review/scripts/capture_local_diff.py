@@ -104,6 +104,37 @@ def git_filemode_enabled(repo: Path) -> bool:
     fail("git config returned an invalid core.filemode value")
 
 
+def _effective_excludes_file(repo: Path) -> Optional[str]:
+    env = {
+        key: value for key, value in os.environ.items()
+        if key in ENV_ALLOW or key == "GIT_CONFIG_SYSTEM"
+    }
+    env.update({
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+    })
+    for key in (
+        "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE",
+        "GIT_CEILING_DIRECTORIES", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+    ):
+        env.pop(key, None)
+    try:
+        result = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-C", str(repo),
+             "config", "--includes", "--path", "--get", "core.excludesFile"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        fail("unable to read effective Git exclude configuration")
+    if result.returncode == 1:
+        return None
+    if result.returncode != 0:
+        fail("unable to read effective Git exclude configuration")
+    return result.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+
+
 def git_supports_attr_source(repo: Path) -> bool:
     version = run_git(repo, ["--version"]).stdout.decode("utf-8", "replace")
     match = re.search(r"\bgit version (\d+)\.(\d+)(?:\.(\d+))?", version)
@@ -248,6 +279,27 @@ def _isolate_git_info_file(repo: Path, git_directory: Path,
         fail("unable to isolate Git {} rules: {}".format(label, exc))
 
 
+def _validate_excludes_file(repo: Path, excludes_file: str) -> None:
+    if not excludes_file:
+        return
+    excludes_path = Path(excludes_file)
+    if not excludes_path.is_absolute():
+        excludes_path = repo / excludes_path
+    if not os.path.lexists(excludes_path):
+        return
+    try:
+        fd = os.open(
+            excludes_path,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                fail("unable to isolate Git exclude rules: not a regular file")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        fail("unable to isolate Git exclude rules: {}".format(exc))
+
+
 def create_isolated_index_git_directory(repo: Path,
                                         support_directory: Path,
                                         include_index_metadata: bool = True) -> Path:
@@ -271,13 +323,17 @@ def create_isolated_index_git_directory(repo: Path,
     set_config("core.bare", "false")
     set_config("core.worktree", str(repo))
     for key in (
-        "core.attributesFile", "core.excludesFile", "core.autocrlf",
-        "core.eol", "core.quotePath", "core.filemode", "core.ignorecase",
-        "core.precomposeUnicode",
+        "core.attributesFile", "core.autocrlf", "core.eol", "core.quotePath",
+        "core.filemode", "core.ignorecase", "core.precomposeUnicode",
     ):
         value = run_git(repo, ["config", "--get", key], check=False)
         if value.returncode == 0:
             set_config(key, value.stdout.decode("utf-8", "surrogateescape").rstrip("\n"))
+
+    effective_excludes = _effective_excludes_file(repo)
+    if effective_excludes is not None:
+        _validate_excludes_file(repo, effective_excludes)
+        set_config("core.excludesFile", effective_excludes)
 
     binary_drivers = run_git(
         repo, ["config", "--local", "--includes", "--name-only", "--get-regexp",
@@ -649,7 +705,7 @@ def has_binary_attribute(repo: Path, path: str, index: Optional[Path],
         return False
     driver = attribute.decode("utf-8", "surrogateescape")
     binary = run_git(
-        repo, ["config", "--local", "--bool", "--get",
+        repo, ["config", "--includes", "--bool", "--get",
                "diff.{}.binary".format(driver)],
         index, check=False, object_directory=object_directory,
         alternate_object_directory=alternate_object_directory,

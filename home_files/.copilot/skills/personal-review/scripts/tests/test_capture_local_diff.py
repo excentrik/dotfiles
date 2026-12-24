@@ -501,6 +501,88 @@ class CaptureTests(TemporaryDirectoryTestCase):
         self.assertNotIn(b"secret-local.txt", output)
         self.assertNotIn(b"private local content", output)
 
+    def test_system_excludes_file_is_preserved_in_isolated_index(self):
+        exclude_file = self.root / "system-excludes"
+        exclude_file.write_text("system-ignored.txt\n")
+        system_config = self.root / "system-gitconfig"
+        system_config.write_text(
+            "[core]\n\texcludesFile = {}\n".format(exclude_file))
+        self.env.pop("GIT_CONFIG_NOSYSTEM")
+        self.env["GIT_CONFIG_SYSTEM"] = str(system_config)
+        (self.repo / "system-ignored.txt").write_text("private system content\n")
+        (self.repo / "visible.txt").write_text("visible content\n")
+
+        result = self.capture()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        metadata = json.loads(result.stdout)
+        output = (self.artifact / "capture.diff").read_bytes()
+        self.assertEqual(metadata["untracked"], ["visible.txt"])
+        self.assertIn(b"visible.txt", output)
+        self.assertNotIn(b"system-ignored.txt", output)
+        self.assertNotIn(b"private system content", output)
+
+    def test_local_and_global_excludes_files_override_system_configuration(self):
+        system_excludes = self.root / "system-excludes"
+        system_excludes.write_text("system-ignored.txt\n")
+        global_excludes = self.root / "global-excludes"
+        global_excludes.write_text("global-ignored.txt\n")
+        local_excludes = self.root / "local-excludes"
+        local_excludes.write_text("local-ignored.txt\n")
+        system_config = self.root / "system-gitconfig"
+        system_config.write_text(
+            "[core]\n\texcludesFile = {}\n".format(system_excludes))
+        global_config = self.home / "gitconfig"
+        global_config.write_text(
+            "[core]\n\texcludesFile = {}\n".format(global_excludes))
+        self.env.pop("GIT_CONFIG_NOSYSTEM")
+        self.env["GIT_CONFIG_SYSTEM"] = str(system_config)
+        self.env["GIT_CONFIG_GLOBAL"] = str(global_config)
+        for name in (
+                "system-ignored.txt", "global-ignored.txt", "local-ignored.txt",
+                "visible.txt"):
+            (self.repo / name).write_text(name + "\n")
+
+        global_artifact = make_private_directory(
+            self.root / "global-excludes-artifacts")
+        global_result = self.capture(
+            output="global-excludes.diff", artifact=global_artifact)
+
+        self.assertEqual(global_result.returncode, 0, global_result.stderr)
+        global_metadata = json.loads(global_result.stdout)
+        self.assertEqual(
+            set(global_metadata["untracked"]),
+            {"system-ignored.txt", "local-ignored.txt", "visible.txt"})
+        self.git("config", "--local", "core.excludesFile", str(local_excludes))
+        local_artifact = make_private_directory(
+            self.root / "local-excludes-artifacts")
+
+        local_result = self.capture(
+            output="local-excludes.diff", artifact=local_artifact)
+
+        self.assertEqual(local_result.returncode, 0, local_result.stderr)
+        local_metadata = json.loads(local_result.stdout)
+        local_output = (local_artifact / "local-excludes.diff").read_bytes()
+        self.assertEqual(
+            set(local_metadata["untracked"]),
+            {"system-ignored.txt", "global-ignored.txt", "visible.txt"})
+        self.assertIn(b"global-ignored.txt", local_output)
+        self.assertIn(b"system-ignored.txt", local_output)
+        self.assertNotIn(b"local-ignored.txt", local_output)
+
+    def test_malformed_system_config_fails_closed_for_exclude_lookup(self):
+        system_config = self.root / "malformed-system-gitconfig"
+        system_config.write_text("[core\n")
+        self.env.pop("GIT_CONFIG_NOSYSTEM")
+        self.env["GIT_CONFIG_SYSTEM"] = str(system_config)
+
+        result = self.capture(
+            expected_head=self.base, base=self.base, merge=self.base)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "unable to read effective Git exclude configuration", result.stderr)
+
     def test_symlinked_info_attributes_skip_large_binary_in_local_modes(self):
         attributes_path = self.git_info_path("attributes")
         attributes_path.unlink(missing_ok=True)
@@ -647,13 +729,17 @@ class CaptureTests(TemporaryDirectoryTestCase):
             "large-tracked.txt" in gap and "large binary blob" in gap
             for gap in metadata["coverage_gaps"]))
 
-    def test_global_binary_driver_flags_are_not_copied(self):
+    def test_global_binary_driver_flags_skip_large_files(self):
         tracked = self.repo / "large-tracked.txt"
         tracked.write_bytes(b"base\n")
         (self.repo / ".gitattributes").write_text(
             "large-tracked.txt diff=global-binary\n")
         global_config = self.home / "gitconfig"
-        global_config.write_text('[diff "global-binary"]\n\tbinary = true\n')
+        global_config.write_text(
+            '[diff "global-binary"]\n'
+            '\tbinary = true\n'
+            '\tcommand = printf unsafe\n'
+            '\ttextconv = printf unsafe\n')
         self.env["GIT_CONFIG_GLOBAL"] = str(global_config)
         self.git("add", ".gitattributes", "large-tracked.txt")
         self.git("commit", "-qm", "add global binary driver")
@@ -662,12 +748,39 @@ class CaptureTests(TemporaryDirectoryTestCase):
         result = self.capture("local changes only", include_base=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         metadata = json.loads(result.stdout)
-        self.assertIn(
-            "large-tracked.txt",
-            {item["path"] for item in metadata["captured_worktree"]})
-        self.assertFalse(any(
+        self.assertEqual(metadata["captured_worktree"], [])
+        self.assertTrue(any(
             "large-tracked.txt" in gap and "large binary blob" in gap
             for gap in metadata["coverage_gaps"]))
+        self.assertNotIn(b"unsafe", (self.artifact / "capture.diff").read_bytes())
+
+        self.git("add", "large-tracked.txt")
+        staged_artifact = make_private_directory(
+            self.root / "staged-binary-artifacts")
+        staged_result = self.capture(
+            "local changes only", include_base=False, output="staged-binary.diff",
+            artifact=staged_artifact)
+        self.assertEqual(staged_result.returncode, 0, staged_result.stderr)
+        staged_metadata = json.loads(staged_result.stdout)
+        self.assertTrue(any(
+            "large-tracked.txt" in gap and "large binary blob" in gap
+            for gap in staged_metadata["coverage_gaps"]))
+        self.assertNotIn(
+            b"unsafe", (staged_artifact / "staged-binary.diff").read_bytes())
+
+        self.git("commit", "-qm", "commit large global binary driver change")
+        committed_artifact = make_private_directory(
+            self.root / "committed-binary-artifacts")
+        committed_result = self.capture(
+            "commits only", output="committed-binary.diff",
+            artifact=committed_artifact)
+        self.assertEqual(committed_result.returncode, 0, committed_result.stderr)
+        committed_metadata = json.loads(committed_result.stdout)
+        self.assertTrue(any(
+            "large-tracked.txt" in gap and "large binary blob" in gap
+            for gap in committed_metadata["coverage_gaps"]))
+        self.assertNotIn(
+            b"unsafe", (committed_artifact / "committed-binary.diff").read_bytes())
 
     def test_large_binary_gitlink_transitions_classify_regular_blob_sides(self):
         gitlink_to_file_oid = "a" * 40
