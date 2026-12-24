@@ -727,6 +727,45 @@ check_copilot_skills() {
   done
 }
 
+check_copilot_skill_linked_package_fixture() {
+  local fixture_root
+  local fixture_output
+
+  fixture_root="$(validation_workspace copilot-skill-linked-package)" || return 1
+  mkdir -p \
+    "${fixture_root}/home_files/.copilot/skills/fixture/scripts/tests" \
+    "${fixture_root}/outside-pkg" || {
+    rm -rf "${fixture_root}"
+    return 1
+  }
+  if ! {
+    printf '%s\n' '# fixture' > \
+      "${fixture_root}/home_files/.copilot/skills/fixture/SKILL.md" &&
+      printf '%s\n' '# fixture package' > "${fixture_root}/outside-pkg/__init__.py" &&
+      printf '%s\n' 'def test_outside(): pass' > "${fixture_root}/outside-pkg/test_outside.py" &&
+      ln -s "${fixture_root}/outside-pkg" \
+        "${fixture_root}/home_files/.copilot/skills/fixture/scripts/tests/linked_pkg"
+  }; then
+    echo "Unable to create the symlinked test package fixture." >&2
+    rm -rf "${fixture_root}"
+    return 1
+  fi
+  if fixture_output="$(
+    COPILOT_SKILL_FIXTURE_TEST=1 BASE_DIR="${fixture_root}" \
+      check_copilot_skill_scripts 2>&1
+  )"; then
+    echo "Copilot skill fixture accepted a symlinked test package." >&2
+    rm -rf "${fixture_root}"
+    return 1
+  fi
+  if ! printf '%s\n' "${fixture_output}" | grep -Fq "Copilot skill directory must not be a symlink"; then
+    echo "Unexpected symlinked test package fixture failure: ${fixture_output}" >&2
+    rm -rf "${fixture_root}"
+    return 1
+  fi
+  rm -rf "${fixture_root}"
+}
+
 check_copilot_skill_scripts() {
   status "Checking Copilot skill scripts and declared paths"
   local skill_dir
@@ -785,8 +824,15 @@ def real_directory(path, label):
 def validate_python_files(root, skill):
     for current, dirs, files in os.walk(str(root), followlinks=False):
         current_path = Path(current)
-        dirs[:] = [name for name in dirs
-                   if not (current_path / name).is_symlink()]
+        for name in dirs:
+            dir_path = current_path / name
+            if dir_path.is_symlink():
+                raise SystemExit("Copilot skill directory must not be a symlink: {}".format(dir_path))
+            resolved_dir = Path(os.path.realpath(dir_path))
+            try:
+                resolved_dir.relative_to(skill)
+            except ValueError:
+                raise SystemExit("Copilot skill directory escapes its skill directory: {}".format(dir_path))
         for name in files:
             path = current_path / name
             if not name.endswith(".py"):
@@ -869,6 +915,8 @@ PY
     fi
     rm -rf "${fixture_root}"
 
+    check_copilot_skill_linked_package_fixture || return 1
+
     fixture_root="$(validation_workspace copilot-skill-tests)" || return 1
     mkdir -p "${fixture_root}/home_files/.copilot/skills/fixture/scripts"
     mkdir "${fixture_root}/outside-tests"
@@ -884,7 +932,7 @@ PY
       rm -rf "${fixture_root}"
       return 1
     fi
-    if ! printf '%s\n' "${fixture_output}" | grep -Fq "scripts/tests directory must not be a symlink"; then
+    if ! printf '%s\n' "${fixture_output}" | grep -Fq "Copilot skill directory must not be a symlink"; then
       echo "Unexpected symlinked scripts/tests fixture failure: ${fixture_output}" >&2
       rm -rf "${fixture_root}"
       return 1
