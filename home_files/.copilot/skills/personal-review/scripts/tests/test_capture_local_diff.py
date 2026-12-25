@@ -782,6 +782,200 @@ class CaptureTests(TemporaryDirectoryTestCase):
         self.assertNotIn(
             b"unsafe", (committed_artifact / "committed-binary.diff").read_bytes())
 
+    def test_system_binary_driver_is_preserved_without_copying_commands(self):
+        system_config = self.root / "system-gitconfig"
+        system_config.write_text(
+            '[diff "system-binary"]\n'
+            '\tbinary = true\n'
+            '\tcommand = printf unsafe\n'
+            '\ttextconv = printf unsafe\n')
+        self.env.pop("GIT_CONFIG_NOSYSTEM", None)
+        self.env["GIT_CONFIG_SYSTEM"] = str(system_config)
+        (self.repo / ".gitattributes").write_text(
+            "*.sysbin diff=system-binary\n")
+        tracked = self.repo / "large.sysbin"
+        tracked.write_bytes(b"base\n")
+        override = self.repo / "override.sysbin"
+        override.write_bytes(b"base\n")
+        self.git("add", ".gitattributes", "large.sysbin", "override.sysbin")
+        self.git("commit", "-qm", "add system binary driver files")
+        tracked.write_bytes(b"x" * (1024 * 1024 + 1))
+
+        worktree_artifact = make_private_directory(
+            self.root / "system-binary-worktree-artifacts")
+        worktree_result = self.capture(
+            "local changes only", include_base=False,
+            output="system-binary-worktree.diff", artifact=worktree_artifact)
+        self.assertEqual(worktree_result.returncode, 0, worktree_result.stderr)
+        worktree_metadata = json.loads(worktree_result.stdout)
+        self.assertEqual(worktree_metadata["captured_worktree"], [])
+        self.assertIn(
+            "large.sysbin: large binary blob skipped (> 1 MiB)",
+            worktree_metadata["coverage_gaps"])
+        self.assertNotIn(
+            b"unsafe", (worktree_artifact / "system-binary-worktree.diff").read_bytes())
+
+        self.git("add", "large.sysbin")
+        staged_artifact = make_private_directory(
+            self.root / "system-binary-staged-artifacts")
+        staged_result = self.capture(
+            "local changes only", include_base=False,
+            output="system-binary-staged.diff", artifact=staged_artifact)
+        self.assertEqual(staged_result.returncode, 0, staged_result.stderr)
+        staged_metadata = json.loads(staged_result.stdout)
+        self.assertEqual(staged_metadata["captured_worktree"], [])
+        self.assertIn(
+            "large.sysbin: large binary blob skipped (> 1 MiB)",
+            staged_metadata["coverage_gaps"])
+        self.assertNotIn(
+            b"unsafe", (staged_artifact / "system-binary-staged.diff").read_bytes())
+
+        self.git("commit", "-qm", "stage system binary file")
+        committed_artifact = make_private_directory(
+            self.root / "system-binary-committed-artifacts")
+        committed_result = self.capture(
+            "commits only", output="system-binary-committed.diff",
+            artifact=committed_artifact)
+        self.assertEqual(committed_result.returncode, 0, committed_result.stderr)
+        committed_metadata = json.loads(committed_result.stdout)
+        self.assertEqual(committed_metadata["captured_worktree"], [])
+        self.assertIn(
+            "large.sysbin: large binary blob skipped (> 1 MiB)",
+            committed_metadata["coverage_gaps"])
+        self.assertNotIn(
+            b"unsafe", (committed_artifact / "system-binary-committed.diff").read_bytes())
+
+        global_config = self.home / "gitconfig"
+        global_config.write_text(
+            '[diff "system-binary"]\n\tbinary = false\n')
+        self.env["GIT_CONFIG_GLOBAL"] = str(global_config)
+        override.write_text("global override\n")
+        global_artifact = make_private_directory(
+            self.root / "system-binary-global-override-artifacts")
+        global_result = self.capture(
+            "local changes only", include_base=False,
+            output="system-binary-global-override.diff", artifact=global_artifact)
+        self.assertEqual(global_result.returncode, 0, global_result.stderr)
+        global_output = (global_artifact / "system-binary-global-override.diff").read_bytes()
+        self.assertIn(b"+global override", global_output)
+        self.assertNotIn(b"Binary files", global_output)
+
+        global_config.write_text(
+            '[diff "system-binary"]\n\tbinary = true\n')
+        self.git("config", "--local", "diff.system-binary.binary", "false")
+        override.write_text("local override\n")
+        local_artifact = make_private_directory(
+            self.root / "system-binary-local-override-artifacts")
+        local_result = self.capture(
+            "local changes only", include_base=False,
+            output="system-binary-local-override.diff", artifact=local_artifact)
+        self.assertEqual(local_result.returncode, 0, local_result.stderr)
+        local_output = (local_artifact / "system-binary-local-override.diff").read_bytes()
+        self.assertIn(b"+local override", local_output)
+        self.assertNotIn(b"Binary files", local_output)
+
+    def test_system_attributes_file_classifies_large_files(self):
+        external_attributes = self.root / "external-attributes"
+        external_attributes.write_text("*.sysbin binary\n")
+        system_config = self.root / "system-gitconfig"
+        system_config.write_text(
+            "[core]\n\tattributesFile = {}\n".format(external_attributes))
+        self.env.pop("GIT_CONFIG_NOSYSTEM", None)
+        self.env.pop("GIT_ATTR_NOSYSTEM", None)
+        self.env["GIT_CONFIG_SYSTEM"] = str(system_config)
+        tracked = self.repo / "large.sysbin"
+        tracked.write_bytes(b"base\n")
+        self.git("add", "large.sysbin")
+        self.git("commit", "-qm", "add system-attributed file")
+        tracked.write_bytes(b"x" * (1024 * 1024 + 1))
+
+        worktree_artifact = make_private_directory(
+            self.root / "system-attributes-worktree-artifacts")
+        worktree_result = self.capture(
+            "local changes only", include_base=False,
+            output="system-attributes-worktree.diff", artifact=worktree_artifact)
+        self.assertEqual(worktree_result.returncode, 0, worktree_result.stderr)
+        worktree_metadata = json.loads(worktree_result.stdout)
+        self.assertEqual(worktree_metadata["captured_worktree"], [])
+        self.assertIn(
+            "large.sysbin: large binary blob skipped (> 1 MiB)",
+            worktree_metadata["coverage_gaps"])
+
+        self.git("add", "large.sysbin")
+        self.git("commit", "-qm", "commit system-attributed file")
+        committed_artifact = make_private_directory(
+            self.root / "system-attributes-committed-artifacts")
+        committed_result = self.capture(
+            "commits only", output="system-attributes-committed.diff",
+            artifact=committed_artifact)
+        self.assertEqual(committed_result.returncode, 0, committed_result.stderr)
+        committed_metadata = json.loads(committed_result.stdout)
+        self.assertEqual(committed_metadata["captured_worktree"], [])
+        self.assertIn(
+            "large.sysbin: large binary blob skipped (> 1 MiB)",
+            committed_metadata["coverage_gaps"])
+
+    def test_binary_only_coverage_gaps_cover_each_capture_layer(self):
+        layered = self.repo / "layered.bin"
+        layered.write_bytes(b"\0committed")
+        self.git("add", "layered.bin")
+        self.git("commit", "-qm", "commit small binary file")
+
+        deleted = self.repo / "deleted.bin"
+        deleted.write_bytes(b"\0deleted")
+        modified = self.repo / "modified.bin"
+        modified.write_bytes(b"base text\n")
+        (self.repo / ".gitattributes").write_text("*.marked binary\n")
+        marked_modified = self.repo / "modified.marked"
+        marked_modified.write_text("marked base\n")
+        self.git("add", ".gitattributes", "deleted.bin", "modified.bin",
+                 "modified.marked")
+        self.git("commit", "-qm", "add binary and text fixtures")
+
+        layered.write_bytes(b"\0staged")
+        self.git("add", "layered.bin")
+        layered.write_bytes(b"\0unstaged")
+        modified.write_bytes(b"\0modified")
+        marked_modified.write_text("marked modified\n")
+        deleted.unlink()
+        untracked = self.repo / "untracked.bin"
+        untracked.write_bytes(b"\0untracked")
+        marked_untracked = self.repo / "untracked.marked"
+        marked_untracked.write_text("marked untracked\n")
+
+        result = self.capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = (self.artifact / "capture.diff").read_bytes()
+        metadata = json.loads(result.stdout)
+        committed = output[output.index(b"BEGIN LAYER: committed"):
+                           output.index(b"END LAYER: committed")]
+        staged = output[output.index(b"BEGIN LAYER: staged"):
+                        output.index(b"END LAYER: staged")]
+        unstaged = output[output.index(b"BEGIN LAYER: unstaged"):
+                          output.index(b"END LAYER: unstaged")]
+        untracked_layer = output[output.index(b"BEGIN LAYER: non-ignored untracked"):
+                                 output.index(b"END LAYER: non-ignored untracked")]
+        self.assertIn(
+            b"Binary files /dev/null and b/layered.bin differ", committed)
+        self.assertIn(b"Binary files a/layered.bin and b/layered.bin differ", staged)
+        self.assertIn(b"Binary files a/layered.bin and b/layered.bin differ", unstaged)
+        self.assertIn(b"Binary files a/modified.bin and b/modified.bin differ", unstaged)
+        self.assertIn(b"Binary files a/deleted.bin and /dev/null differ", unstaged)
+        self.assertIn(b"+marked modified", unstaged)
+        self.assertIn(b"Binary files /dev/null and b/untracked.bin differ", untracked_layer)
+        self.assertIn(b"+marked untracked", untracked_layer)
+        for path in ("layered.bin", "modified.bin", "deleted.bin", "untracked.bin"):
+            self.assertIn(
+                "{}: binary-only content is unassessed".format(path),
+                metadata["coverage_gaps"])
+        for path in ("modified.marked", "untracked.marked"):
+            self.assertIn(
+                "{}: binary-only content is unassessed".format(path),
+                metadata["coverage_gaps"])
+        self.assertEqual(
+            metadata["coverage_gaps"].count(
+                "layered.bin: binary-only content is unassessed"), 1)
+
     def test_large_binary_gitlink_transitions_classify_regular_blob_sides(self):
         gitlink_to_file_oid = "a" * 40
         file_to_gitlink_oid = "b" * 40
@@ -1042,6 +1236,34 @@ class CaptureTests(TemporaryDirectoryTestCase):
         self.assertEqual(
             run_git.call_args[0][1],
             ["diff", "--submodule=short", "--no-color"])
+
+    def test_reviewed_diff_scopes_numstat_to_visible_batches(self):
+        skipped_path = "foo/large.bin"
+        skipped_gap = "{}: large binary blob skipped (> 1 MiB)".format(skipped_path)
+        numstat_result = subprocess.CompletedProcess([], 0, b"", b"")
+        diff_result = subprocess.CompletedProcess([], 0, b"diff", b"")
+        arguments = ["--cached", self.base]
+        pathspecs = capture_local_diff.diff_pathspecs(
+            ["foo"], [skipped_path])
+        with mock.patch.object(
+                capture_local_diff, "large_binary_paths",
+                return_value=(
+                    [skipped_path], [skipped_gap], ["foo", skipped_path])):
+            with mock.patch.object(
+                    capture_local_diff, "run_git",
+                    side_effect=[numstat_result, diff_result]) as run_git:
+                diff, gaps = capture_local_diff.reviewed_diff(
+                    self.repo, arguments, None, None, None, None, None)
+
+        self.assertEqual(diff, b"diff")
+        self.assertEqual(gaps, [skipped_gap])
+        self.assertEqual(
+            run_git.call_args_list[0][0][1],
+            ["diff", "--numstat", "--no-renames", "-z",
+             "--submodule=short", *arguments, *pathspecs])
+        self.assertEqual(
+            run_git.call_args_list[1][0][1],
+            ["diff", "--submodule=short", *arguments, *pathspecs])
 
     def test_reviewed_diff_bounds_pathspec_argument_batches(self):
         changed_paths = ["path-{}-{}".format(index, "x" * 240)

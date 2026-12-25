@@ -27,7 +27,8 @@ MAX_DIFF_PATHSPEC_BYTES = 64 * 1024
 MODES = ("all local content", "local changes only", "commits only", "staged only")
 ENV_ALLOW = {
     "HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_NOSYSTEM", "GIT_EXCLUDES_FILE", "XDG_CONFIG_HOME",
+    "GIT_CONFIG_NOSYSTEM", "GIT_ATTR_NOSYSTEM", "GIT_EXCLUDES_FILE",
+    "XDG_CONFIG_HOME",
 }
 
 
@@ -46,7 +47,6 @@ def git_env(repo: Path, index: Optional[Path] = None,
         "GIT_NO_LAZY_FETCH": "1",
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_NO_REPLACE_OBJECTS": "1",
-        "GIT_ATTR_NOSYSTEM": "1",
         "GIT_CONFIG_NOSYSTEM": "1",
     })
     for key in (
@@ -104,7 +104,8 @@ def git_filemode_enabled(repo: Path) -> bool:
     fail("git config returned an invalid core.filemode value")
 
 
-def _effective_excludes_file(repo: Path) -> Optional[str]:
+def _effective_git_config(repo: Path, args: Sequence[str],
+                          label: str) -> subprocess.CompletedProcess:
     env = {
         key: value for key, value in os.environ.items()
         if key in ENV_ALLOW or key == "GIT_CONFIG_SYSTEM"
@@ -124,15 +125,13 @@ def _effective_excludes_file(repo: Path) -> Optional[str]:
     try:
         result = subprocess.run(
             ["git", "-c", "core.fsmonitor=false", "-C", str(repo),
-             "config", "--includes", "--path", "--get", "core.excludesFile"],
+             "config", *args],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError:
-        fail("unable to read effective Git exclude configuration")
-    if result.returncode == 1:
-        return None
-    if result.returncode != 0:
-        fail("unable to read effective Git exclude configuration")
-    return result.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+        fail("unable to read effective Git {} configuration".format(label))
+    if result.returncode not in (0, 1):
+        fail("unable to read effective Git {} configuration".format(label))
+    return result
 
 
 def git_supports_attr_source(repo: Path) -> bool:
@@ -279,25 +278,62 @@ def _isolate_git_info_file(repo: Path, git_directory: Path,
         fail("unable to isolate Git {} rules: {}".format(label, exc))
 
 
-def _validate_excludes_file(repo: Path, excludes_file: str) -> None:
-    if not excludes_file:
+def _validate_rules_file(repo: Path, path_value: str, label: str) -> None:
+    if not path_value:
         return
-    excludes_path = Path(excludes_file)
-    if not excludes_path.is_absolute():
-        excludes_path = repo / excludes_path
-    if not os.path.lexists(excludes_path):
+    rules_path = Path(path_value)
+    if not rules_path.is_absolute():
+        rules_path = repo / rules_path
+    if not os.path.lexists(rules_path):
         return
     try:
         fd = os.open(
-            excludes_path,
+            rules_path,
             os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
-                fail("unable to isolate Git exclude rules: not a regular file")
+                fail("unable to isolate Git {} rules: not a regular file".format(label))
         finally:
             os.close(fd)
     except OSError as exc:
-        fail("unable to isolate Git exclude rules: {}".format(exc))
+        fail("unable to isolate Git {} rules: {}".format(label, exc))
+
+
+def _effective_rules_file(repo: Path, key: str, label: str) -> Optional[str]:
+    result = _effective_git_config(
+        repo, ["--includes", "--path", "--get", key], label)
+    if result.returncode == 1:
+        return None
+    path_value = result.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+    _validate_rules_file(repo, path_value, label)
+    return path_value
+
+
+def _set_isolated_git_config(repo: Path, git_directory: Path,
+                             key: str, value: str) -> None:
+    configured = subprocess.run(
+        ["git", "--git-dir", str(git_directory), "config", "--local", key, value],
+        env=git_env(repo), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if configured.returncode:
+        fail("unable to configure isolated index metadata")
+
+
+def _copy_effective_binary_drivers(repo: Path, git_directory: Path) -> None:
+    binary_drivers = _effective_git_config(
+        repo, ["--includes", "--name-only", "--get-regexp",
+               r"^diff\..*\.binary$"], "binary driver")
+    if binary_drivers.returncode == 1:
+        return
+    keys = binary_drivers.stdout.decode(
+        "utf-8", "surrogateescape").splitlines()
+    for key in sorted(set(keys)):
+        if not key.startswith("diff.") or not key.endswith(".binary"):
+            continue
+        value = _effective_git_config(
+            repo, ["--includes", "--bool", "--get", key], "binary driver")
+        normalized = value.stdout.decode("ascii", "ignore").strip().lower()
+        if value.returncode == 0 and normalized in ("true", "false"):
+            _set_isolated_git_config(repo, git_directory, key, normalized)
 
 
 def create_isolated_index_git_directory(repo: Path,
@@ -313,44 +349,26 @@ def create_isolated_index_git_directory(repo: Path,
     if initialized.returncode:
         fail("unable to initialize isolated index metadata")
 
-    def set_config(key: str, value: str) -> None:
-        configured = subprocess.run(
-            ["git", "--git-dir", str(git_directory), "config", "--local", key, value],
-            env=git_env(repo), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if configured.returncode:
-            fail("unable to configure isolated index metadata")
-
-    set_config("core.bare", "false")
-    set_config("core.worktree", str(repo))
+    _set_isolated_git_config(repo, git_directory, "core.bare", "false")
+    _set_isolated_git_config(repo, git_directory, "core.worktree", str(repo))
     for key in (
-        "core.attributesFile", "core.autocrlf", "core.eol", "core.quotePath",
-        "core.filemode", "core.ignorecase", "core.precomposeUnicode",
+        "core.autocrlf", "core.eol", "core.quotePath", "core.filemode",
+        "core.ignorecase", "core.precomposeUnicode",
     ):
         value = run_git(repo, ["config", "--get", key], check=False)
         if value.returncode == 0:
-            set_config(key, value.stdout.decode("utf-8", "surrogateescape").rstrip("\n"))
+            _set_isolated_git_config(
+                repo, git_directory, key,
+                value.stdout.decode("utf-8", "surrogateescape").rstrip("\n"))
 
-    effective_excludes = _effective_excludes_file(repo)
-    if effective_excludes is not None:
-        _validate_excludes_file(repo, effective_excludes)
-        set_config("core.excludesFile", effective_excludes)
+    for key, label in (
+            ("core.excludesFile", "exclude"),
+            ("core.attributesFile", "attribute")):
+        rules_file = _effective_rules_file(repo, key, label)
+        if rules_file is not None:
+            _set_isolated_git_config(repo, git_directory, key, rules_file)
 
-    binary_drivers = run_git(
-        repo, ["config", "--local", "--includes", "--name-only", "--get-regexp",
-               r"^diff\..*\.binary$"], check=False)
-    if binary_drivers.returncode == 0:
-        for key in binary_drivers.stdout.decode(
-                "utf-8", "surrogateescape").splitlines():
-            driver = key[len("diff."):-len(".binary")] if (
-                key.startswith("diff.") and key.endswith(".binary")) else ""
-            if not driver:
-                continue
-            value = run_git(
-                repo, ["config", "--local", "--includes", "--bool", "--get", key],
-                check=False)
-            normalized = value.stdout.decode("ascii", "ignore").strip().lower()
-            if value.returncode == 0 and normalized in ("true", "false"):
-                set_config(key, normalized)
+    _copy_effective_binary_drivers(repo, git_directory)
 
     if include_index_metadata:
         git_directory_text = run_git(
@@ -561,6 +579,15 @@ def _rewrite_diff_headers(diff: bytes, path: str, has_old_path: bool,
     return b"".join(rewritten)
 
 
+def _is_binary_only_diff(diff: bytes) -> bool:
+    for line in diff.splitlines():
+        if line.startswith(b"@@ "):
+            return False
+        if line.startswith((b"Binary files ", b"GIT binary patch")):
+            return True
+    return False
+
+
 def diff_no_index(repo: Path, artifact: Path, path: str, old: Optional[bytes],
                   new: Optional[bytes], tag: str, counter: int,
                   old_mode: Optional[int], new_mode: Optional[int],
@@ -713,6 +740,20 @@ def has_binary_attribute(repo: Path, path: str, index: Optional[Path],
     return binary.returncode == 0 and binary.stdout.strip().lower() == b"true"
 
 
+def _record_binary_only_gap(repo: Path, path: str, diff: bytes,
+                            index: Optional[Path],
+                            object_directory: Optional[Path],
+                            alternate_object_directory: Optional[Path],
+                            git_directory: Optional[Path],
+                            gaps: List[str]) -> None:
+    has_hunks = any(line.startswith(b"@@ ") for line in diff.splitlines())
+    attributed_binary = has_hunks and has_binary_attribute(
+        repo, path, index, None, object_directory, alternate_object_directory,
+        git_directory)
+    if _is_binary_only_diff(diff) or attributed_binary:
+        gaps.append("{}: binary-only content is unassessed".format(path))
+
+
 def large_binary_paths(repo: Path, diff_arguments: Sequence[str],
                        index: Optional[Path], attr_source: Optional[str],
                        object_directory: Optional[Path],
@@ -808,6 +849,39 @@ def large_binary_paths(repo: Path, diff_arguments: Sequence[str],
         coverage_gaps,
         sorted(set(changed_paths)),
     )
+
+
+def _binary_only_paths(repo: Path, diff_arguments: Sequence[str],
+                       index: Optional[Path], attr_source: Optional[str],
+                       object_directory: Optional[Path],
+                       alternate_object_directory: Optional[Path],
+                       git_directory: Optional[Path]) -> List[str]:
+    output = run_git(
+        repo, ["diff", "--numstat", "--no-renames", "-z", *diff_arguments],
+        index, attr_source=attr_source, object_directory=object_directory,
+        alternate_object_directory=alternate_object_directory,
+        git_directory=git_directory).stdout
+    return sorted({
+        record[4:].decode("utf-8", "surrogateescape")
+        for record in output.split(b"\0")
+        if record.startswith(b"-\t-\t")
+    })
+
+
+def _binary_only_coverage_gaps(
+        repo: Path, diff_arguments: Sequence[str], skipped: Sequence[str],
+        index: Optional[Path], attr_source: Optional[str],
+        object_directory: Optional[Path],
+        alternate_object_directory: Optional[Path],
+        git_directory: Optional[Path],
+        pathspecs: Sequence[str] = ()) -> List[str]:
+    return [
+        "{}: binary-only content is unassessed".format(path)
+        for path in _binary_only_paths(
+            repo, [*diff_arguments, *pathspecs], index, attr_source,
+            object_directory, alternate_object_directory, git_directory)
+        if path not in skipped
+    ]
 
 
 def diff_pathspec_batches(repo: Path, paths: Sequence[str],
@@ -908,6 +982,9 @@ def reviewed_diff(repo: Path, arguments: Sequence[str], index: Optional[Path],
         return b"", gaps
     diff_arguments = ["--submodule=short", *arguments]
     if not skipped:
+        gaps.extend(_binary_only_coverage_gaps(
+            repo, diff_arguments, skipped, index, attr_source, object_directory,
+            alternate_object_directory, git_directory))
         result = run_git(
             repo, ["diff", *diff_arguments], index,
             attr_source=attr_source, object_directory=object_directory,
@@ -922,9 +999,12 @@ def reviewed_diff(repo: Path, arguments: Sequence[str], index: Optional[Path],
             skipped_path for skipped_path in skipped
             if any(skipped_path.startswith(path + "/") for path in batch)
         })
+        pathspecs = diff_pathspecs(batch, exclusions)
+        gaps.extend(_binary_only_coverage_gaps(
+            repo, diff_arguments, skipped, index, attr_source, object_directory,
+            alternate_object_directory, git_directory, pathspecs))
         result = run_git(
-            repo, ["diff", *diff_arguments,
-                   *diff_pathspecs(batch, exclusions)], index,
+            repo, ["diff", *diff_arguments, *pathspecs], index,
             attr_source=attr_source, object_directory=object_directory,
             alternate_object_directory=alternate_object_directory,
             git_directory=git_directory)
@@ -1289,9 +1369,13 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
                 if gap_detail:
                     gaps.append(gap_detail)
                 diff_counter += 1
-                sections.append(diff_no_index(
+                section = diff_no_index(
                     repo, artifact, path, None, captured, "unstaged",
-                    diff_counter, None, captured_mode, captured_path))
+                    diff_counter, None, captured_mode, captured_path)
+                sections.append(section)
+                _record_binary_only_gap(
+                    repo, path, section, pinned_index, capture_object_directory,
+                    repository_object_directory, index_git_directory, gaps)
                 continue
             if indexed_mode == 0o120000:
                 captured, gap, captured_mode = read_worktree(
@@ -1315,9 +1399,13 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
                 if gap_detail:
                     gaps.append(gap_detail)
                 diff_counter += 1
-                sections.append(diff_no_index(
+                section = diff_no_index(
                     repo, artifact, path, None, captured, "unstaged",
-                    diff_counter, None, captured_mode, captured_path))
+                    diff_counter, None, captured_mode, captured_path)
+                sections.append(section)
+                _record_binary_only_gap(
+                    repo, path, section, pinned_index, capture_object_directory,
+                    repository_object_directory, index_git_directory, gaps)
                 continue
             captured, gap, captured_mode = read_worktree(
                 repo, path, index_git_directory, index=pinned_index,
@@ -1348,8 +1436,13 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
                     indexed = None
                 if indexed is not None:
                     diff_counter += 1
-                    sections.append(diff_no_index(repo, artifact, path, indexed, None, "unstaged",
-                                                  diff_counter, indexed_mode, None))
+                    section = diff_no_index(
+                        repo, artifact, path, indexed, None, "unstaged",
+                        diff_counter, indexed_mode, None)
+                    sections.append(section)
+                    _record_binary_only_gap(
+                        repo, path, section, pinned_index, capture_object_directory,
+                        repository_object_directory, index_git_directory, gaps)
                     manifest.append({"path": path, "deleted": True})
                     continue
                 if gap != "worktree directory":
@@ -1396,9 +1489,14 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
                     path, indexed_mode, effective_captured_mode))
             elif not skip_indexed and (indexed != captured or mode_changed):
                 diff_counter += 1
-                sections.append(diff_no_index(repo, artifact, path, indexed, captured, "unstaged",
-                                              diff_counter, indexed_mode,
-                                              effective_captured_mode, captured_path))
+                section = diff_no_index(
+                    repo, artifact, path, indexed, captured, "unstaged",
+                    diff_counter, indexed_mode, effective_captured_mode,
+                    captured_path)
+                sections.append(section)
+                _record_binary_only_gap(
+                    repo, path, section, pinned_index, capture_object_directory,
+                    repository_object_directory, index_git_directory, gaps)
         sections.append(b"END LAYER: unstaged index-to-worktree\n")
         sections.append(b"BEGIN LAYER: non-ignored untracked files\n")
         for path in parse_paths(run_git(
@@ -1418,12 +1516,18 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
                 artifact, "captured-{}".format(len(manifest)), captured, 0o600)
             manifest[-1]["captured_path"] = str(captured_path.resolve())
             diff_counter += 1
-            sections.append(diff_no_index(repo, artifact, path, None, captured, "untracked",
-                                          diff_counter, None, captured_mode, captured_path))
+            section = diff_no_index(
+                repo, artifact, path, None, captured, "untracked",
+                diff_counter, None, captured_mode, captured_path)
+            sections.append(section)
+            _record_binary_only_gap(
+                repo, path, section, pinned_index, capture_object_directory,
+                repository_object_directory, index_git_directory, gaps)
         sections.append(b"END LAYER: non-ignored untracked files\n")
 
     output_data = b"".join(sections)
     output_file = write_exclusive(artifact, output_name, output_data)
+    deduplicated_gaps = list(dict.fromkeys(gaps))
     metadata = {
         "snapshot": {"repo_root": str(repo), "base": base, "head": head,
                      "merge_base": supplied_merge, "mode": args.mode},
@@ -1445,7 +1549,7 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
         }[args.mode],
         "captured_worktree": manifest,
         "untracked": untracked,
-        "coverage_gaps": gaps,
+        "coverage_gaps": deduplicated_gaps,
     }
     print(json.dumps(metadata, sort_keys=True))
     return 0
