@@ -177,6 +177,7 @@ By default, validation checks Linux/WSL-oriented hosts (`unix`, `wsl`, and `dock
 ```
 
 Use `helpers/validate.sh --extensions` for extension-only checks.
+Use `helpers/validate.sh --core-only` to run the core suite while skipping repository extension validators (cannot be combined with `--extensions`).
 
 Validation also checks that the generated "Commands available" section is up to date. If that check fails, regenerate it with `./generate_shortcuts_documentation.sh` instead of editing the generated section manually.
 
@@ -196,7 +197,7 @@ Before installing onto an existing machine, inspect local-only state without pri
 ~/.dotfiles$ ssh <host> 'for path in ~/.extra ~/.gitconfig_local ~/.gitconfig ~/.bashrc ~/.bash_profile ~/.profile ~/.config/systemd/user ~/.kube ~/.claude/settings.json ~/.claude/skills ~/.claude/projects ~/.copilot/settings.json ~/.copilot/skills ~/.copilot/sessions ~/.copilot/logs /etc/profile.d; do if [ -e "$path" ]; then stat -c "%n | %F | %s bytes | %y" "$path"; else printf "%s | missing\n" "$path"; fi; done'
 ```
 
-Preserve machine-specific shell snippets in `~/.extra` and machine-specific Git settings in `~/.gitconfig_local`. Keep kubeconfig contents, user/system services, Claude/Copilot sessions, unreviewed generated skills, caches, logs, plugin runtime state, auth/OAuth/API state, credentials, private keys, and system-managed `/etc` state out of this repository. The Copilot role links the reviewed skills into `~/.copilot/skills/` during installation so personal skills can coexist beside them and update with the dotfiles checkout. It also installs Impeccable as a Copilot plugin when absent; update it later with `copilot plugin update impeccable`.
+Preserve machine-specific shell snippets in `~/.extra` and machine-specific Git settings in `~/.gitconfig_local`. Keep cluster config contents, user/system services, Claude/Copilot sessions, unreviewed generated skills, caches, logs, plugin runtime state, auth/OAuth/API state, credentials, private keys, and system-managed `/etc` state out of this repository. The Copilot role links reviewed skills into `~/.copilot/skills/` and managed custom agents into `~/.copilot/agents/` during installation, so they update with the dotfiles checkout while personal skills and agents can coexist beside them. It also installs Impeccable as a Copilot plugin when absent; update it later with `copilot plugin update impeccable`.
 
 ## Loading source files
 

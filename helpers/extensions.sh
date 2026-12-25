@@ -439,9 +439,12 @@ extensions_initialize() {
       echo "error: extension root escapes the extensions directory: '${extension_entry}'." >&2
       return 1
     fi
+    manifest="${extension_root}/extension.conf"
+    if [ ! -e "${manifest}" ] && [ ! -L "${manifest}" ]; then
+      continue
+    fi
     extension_id="${extension_entry##*/}"
     extensions_validate_identifier "${extension_id}" "extension directory id" || return 1
-    manifest="${extension_root}/extension.conf"
     extensions_validate_active_path "${manifest}" "${extension_root}" "extension manifest" || return 1
     extensions_parse_manifest "${manifest}" || return 1
     if extensions_array_contains "${MANIFEST_ID}" "${EXTENSION_IDS[@]+"${EXTENSION_IDS[@]}"}"; then

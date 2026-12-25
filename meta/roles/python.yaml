@@ -1,6 +1,10 @@
 - apt:
     - python3
 
+- defaults:
+    link:
+      create: true
+
 - link:
     ~/.aliases/python_aliases.sh: home_files/.aliases/python_aliases.sh
 

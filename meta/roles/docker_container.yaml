@@ -3,6 +3,10 @@
     - netcat-openbsd
     - iproute2
 
+- defaults:
+    link:
+      create: true
+
 - link:
     ~/.aliases/docker_container_aliases.sh: home_files/.aliases/docker_container_aliases.sh
     ~/.aliases/ssh_tunnels.sh: home_files/.aliases/ssh_tunnels.sh

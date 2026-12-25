@@ -1,2 +1,6 @@
+- defaults:
+    link:
+      create: true
+
 - link:
     ~/.inputrc: home_files/.inputrc

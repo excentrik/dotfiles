@@ -1,2 +1,6 @@
+- defaults:
+    link:
+      create: true
+
 - link:
     ~/.aliases/docker_aliases.sh: home_files/.aliases/docker_aliases.sh
