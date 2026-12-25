@@ -431,6 +431,78 @@ class CaptureTests(TemporaryDirectoryTestCase):
         self.assertEqual(metadata["untracked"], [])
         self.assertIsNone(metadata["pinned_index"])
 
+    def test_trailing_space_repository_captures_local_and_committed_layers(self):
+        repository = self.root / "repo trailing "
+        repository.mkdir()
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-c", "commit.gpgsign=false", "-C", str(repository), *args],
+                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                check=True).stdout.decode().strip()
+
+        git("init", "-q")
+        git("config", "user.name", "Test User")
+        git("config", "user.email", "test@example.com")
+        tracked = repository / "tracked.txt"
+        tracked.write_bytes(b"initial content\n")
+        git("add", "tracked.txt")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        tracked.write_bytes(b"committed content\n")
+        git("commit", "-qam", "committed change")
+        head = git("rev-parse", "HEAD")
+
+        tracked.write_bytes(b"unstaged content\n")
+        (repository / "staged.txt").write_bytes(b"staged content\n")
+        git("add", "staged.txt")
+        (repository / "visible.txt").write_bytes(b"untracked content\n")
+        (repository / "ignored.txt").write_bytes(b"ignored content\n")
+        (repository / ".git" / "info" / "exclude").write_text("ignored.txt\n")
+
+        cases = (
+            ("all local content", "all", [
+                "committed merge-base-to-HEAD", "staged HEAD-to-index",
+                "unstaged index-to-worktree", "non-ignored untracked files"]),
+            ("commits only", "commits", ["committed merge-base-to-HEAD"]),
+        )
+        for mode, suffix, expected_layers in cases:
+            with self.subTest(mode=mode):
+                artifact = make_private_directory(
+                    self.root / ("trailing-space-" + suffix))
+                result = run_python_script(
+                    SCRIPT, "--repo", repository, "--expected-head", head,
+                    "--mode", mode, "--artifact-dir", artifact,
+                    "--output", suffix + ".diff", "--base", base,
+                    "--merge-base", base, env=self.env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+                metadata = json.loads(result.stdout)
+                self.assertEqual(
+                    metadata["snapshot"]["repo_root"], str(repository.resolve()))
+                self.assertEqual(metadata["layers"], expected_layers)
+                output = (artifact / (suffix + ".diff")).read_bytes()
+                for layer in expected_layers:
+                    self.assertIn(
+                        ("BEGIN LAYER: " + layer).encode("utf-8"), output)
+                self.assertIn(b"committed content", output)
+                self.assertNotIn(b"ignored.txt", output)
+
+                if mode == "all local content":
+                    self.assertIn(b"staged content", output)
+                    self.assertIn(b"unstaged content", output)
+                    self.assertIn(b"untracked content", output)
+                    self.assertEqual(metadata["untracked"], ["visible.txt"])
+                    self.assertEqual(
+                        {item["path"] for item in metadata["captured_worktree"]},
+                        {"tracked.txt", "visible.txt"})
+                else:
+                    self.assertNotIn(b"staged content", output)
+                    self.assertNotIn(b"unstaged content", output)
+                    self.assertNotIn(b"untracked content", output)
+                    self.assertEqual(metadata["untracked"], [])
+                    self.assertEqual(metadata["captured_worktree"], [])
+
     def test_committed_diff_uses_attributes_from_captured_head(self):
         if not capture_local_diff.git_supports_attr_source(self.repo):
             self.skipTest("Git does not support GIT_ATTR_SOURCE")

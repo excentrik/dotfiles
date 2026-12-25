@@ -36,6 +36,15 @@ class CaptureError(Exception):
     pass
 
 
+def _git_path_stdout(stdout: bytes) -> str:
+    text = stdout.decode("utf-8", "surrogateescape")
+    if text.endswith("\r\n"):
+        return text[:-2]
+    if text.endswith("\n"):
+        return text[:-1]
+    return text
+
+
 def fail(message: str) -> "None":
     raise CaptureError(message)
 
@@ -248,10 +257,8 @@ def _write_isolated_git_info_file(git_directory: Path, name: str, data: bytes) -
 
 def _isolate_git_info_file(repo: Path, git_directory: Path,
                            name: str, label: str) -> None:
-    source_text = run_git(
-        repo, ["rev-parse", "--git-path", "info/" + name]
-    ).stdout.decode("utf-8", "surrogateescape").strip()
-    source_path = Path(source_text)
+    source_path = Path(_git_path_stdout(run_git(
+        repo, ["rev-parse", "--git-path", "info/" + name]).stdout))
     if not source_path.is_absolute():
         source_path = repo / source_path
     if not os.path.lexists(source_path):
@@ -304,7 +311,7 @@ def _effective_rules_file(repo: Path, key: str, label: str) -> Optional[str]:
         repo, ["--includes", "--path", "--get", key], label)
     if result.returncode == 1:
         return None
-    path_value = result.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+    path_value = _git_path_stdout(result.stdout)
     _validate_rules_file(repo, path_value, label)
     return path_value
 
@@ -371,10 +378,11 @@ def create_isolated_index_git_directory(repo: Path,
     _copy_effective_binary_drivers(repo, git_directory)
 
     if include_index_metadata:
-        git_directory_text = run_git(
-            repo, ["rev-parse", "--absolute-git-dir"]).stdout.decode().strip()
+        git_directory_text = _git_path_stdout(run_git(
+            repo, ["rev-parse", "--absolute-git-dir"]).stdout)
         source_directories = {Path(git_directory_text).resolve(strict=True)}
-        common_text = run_git(repo, ["rev-parse", "--git-common-dir"]).stdout.decode().strip()
+        common_text = _git_path_stdout(
+            run_git(repo, ["rev-parse", "--git-common-dir"]).stdout)
         common_directory = Path(common_text)
         if not common_directory.is_absolute():
             common_directory = repo / common_directory
@@ -480,8 +488,7 @@ def worktree_commit_oid(repo: Path, relative: str) -> Optional[str]:
             check=False)
         if top_level.returncode:
             return None
-        top_level_path = Path(
-            top_level.stdout.decode("utf-8", "surrogateescape").strip())
+        top_level_path = Path(_git_path_stdout(top_level.stdout))
         if top_level_path.resolve(strict=True) != path.resolve(strict=True):
             return None
         result = run_git(
@@ -1136,7 +1143,8 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
     artifact = Path(args.artifact_dir)
     if not repo.is_dir():
         fail("--repo must be a directory")
-    top = run_git(repo, ["rev-parse", "--show-toplevel"]).stdout.decode().strip()
+    top = _git_path_stdout(
+        run_git(repo, ["rev-parse", "--show-toplevel"]).stdout)
     if repo != Path(top).resolve(strict=True):
         fail("--repo must resolve to the Git worktree root")
     artifact = validate_artifact_dir(artifact, repo)
@@ -1180,7 +1188,8 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
     repository_object_directory: Optional[Path] = None
     if args.mode != "commits only":
         pinned_index = write_exclusive(artifact, "pinned-index", b"")
-        source_index_text = run_git(repo, ["rev-parse", "--git-path", "index"]).stdout.decode().strip()
+        source_index_text = _git_path_stdout(
+            run_git(repo, ["rev-parse", "--git-path", "index"]).stdout)
         source_index = Path(source_index_text)
         if not source_index.is_absolute():
             source_index = repo / source_index
@@ -1206,8 +1215,8 @@ def _capture_local_diff(argv: Optional[Sequence[str]],
     capture_object_directory = capture_support_directory / "objects"
     capture_object_directory.mkdir(mode=0o700)
     capture_object_directory = capture_object_directory.resolve(strict=True)
-    object_path_text = run_git(
-        repo, ["rev-parse", "--git-path", "objects"]).stdout.decode().strip()
+    object_path_text = _git_path_stdout(run_git(
+        repo, ["rev-parse", "--git-path", "objects"]).stdout)
     repository_object_directory = Path(object_path_text)
     if not repository_object_directory.is_absolute():
         repository_object_directory = repo / repository_object_directory
