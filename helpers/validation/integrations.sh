@@ -334,7 +334,7 @@ check_role_dependency_dry_run() {
   local bun_line
   local claude_line
 
-  tmp_home="$(mktemp -d)"
+  tmp_home="$(validation_workspace role-dependency-dry-run)" || return 1
   if ! output="$(HOME="${tmp_home}" DOTFILES_BOOTSTRAP=1 ./install-role claude --dry-run --exit-on-failure 2>&1)"; then
     echo "${output}" >&2
     rm -rf "${tmp_home}"
@@ -367,6 +367,7 @@ check_copilot_setup_volta_bootstraps_node() {
   local operation_log
   local npm_log
   local volta_npm_log
+  local curl_log
   local expected_operations
 
   tmp_home="$(validation_workspace copilot-volta-home)"
@@ -374,6 +375,7 @@ check_copilot_setup_volta_bootstraps_node() {
   operation_log="${tmp_home}/volta-operations.log"
   npm_log="${tmp_home}/npm-operations.log"
   volta_npm_log="${tmp_home}/volta-npm-operations.log"
+  curl_log="${tmp_home}/curl-operations.log"
   mkdir -p "${tmp_home}/.local/bin" "${tmp_home}/.volta/bin"
 
   cat > "${tmp_bin}/volta" <<'SH'
@@ -479,6 +481,7 @@ SH
   chmod +x "${tmp_home}/.local/bin/npm"
   cat > "${tmp_bin}/curl" <<'SH'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >> "${HOME}/curl-operations.log"
 exit 1
 SH
   chmod +x "${tmp_bin}/curl"
@@ -521,6 +524,67 @@ SH
     return 1
   fi
 
+  cat > "${tmp_home}/.volta/bin/node" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-p" ]; then
+  printf '24\n'
+else
+  printf 'v24.0.0\n'
+fi
+SH
+  chmod +x "${tmp_home}/.volta/bin/node"
+  cat > "${tmp_home}/.local/bin/node" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-p" ]; then
+  printf '20\n'
+else
+  printf 'v20.0.0\n'
+fi
+SH
+  chmod +x "${tmp_home}/.local/bin/node"
+  rm -f "${tmp_home}/.volta/bin/copilot"
+  : > "${operation_log}"
+  : > "${npm_log}"
+  : > "${volta_npm_log}"
+  : > "${curl_log}"
+
+  if ! output="$(
+    env -u COPILOT_HOME \
+    HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
+    PATH="${tmp_bin}:/usr/bin:/bin" \
+    DOTFILES_COPILOT_IMPECCABLE=0 \
+    helpers/copilot_setup.sh 2>&1
+  )"; then
+    echo "${output}" >&2
+    return 1
+  fi
+
+  if [ "$(cat "${operation_log}")" != "@github/copilot" ]; then
+    echo "Expected existing Volta Node.js 24 to install Copilot without upgrading Node.js." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+  if [ -s "${npm_log}" ] || [ -s "${volta_npm_log}" ] || [ -s "${curl_log}" ]; then
+    echo "Expected existing Volta Node.js 24 to avoid npm and curl." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${output}" | grep -q 'GitHub Copilot CLI is in PATH'; then
+    echo "Expected Copilot setup to finish with existing Volta Node.js 24." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  cat > "${tmp_home}/.local/bin/node" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-p" ]; then
+  printf '24\n'
+else
+  printf 'v24.0.0\n'
+fi
+SH
+  chmod +x "${tmp_home}/.local/bin/node"
   cat > "${tmp_home}/.volta/bin/node" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = "-p" ]; then
@@ -766,6 +830,43 @@ check_copilot_skill_linked_package_fixture() {
   rm -rf "${fixture_root}"
 }
 
+check_copilot_skill_parent_symlink_fixture() {
+  local fixture_root
+  local outside_root
+  local fixture_output
+
+  fixture_root="$(validation_workspace copilot-skill-parent-symlink)" || return 1
+  outside_root="$(validation_workspace copilot-skill-parent-outside)" || return 1
+  mkdir -p \
+    "${fixture_root}/home_files/.copilot" \
+    "${outside_root}/skills/fixture" || {
+    rm -rf "${fixture_root}" "${outside_root}"
+    return 1
+  }
+  printf '%s\n' '# fixture' > "${outside_root}/skills/fixture/SKILL.md"
+  if ! ln -s "${outside_root}/skills" \
+    "${fixture_root}/home_files/.copilot/skills"; then
+    echo "Unable to create the symlinked Copilot skills parent fixture." >&2
+    rm -rf "${fixture_root}" "${outside_root}"
+    return 1
+  fi
+  if fixture_output="$(
+    COPILOT_SKILL_FIXTURE_TEST=1 BASE_DIR="${fixture_root}" \
+      check_copilot_skill_scripts 2>&1
+  )"; then
+    echo "Copilot skill fixture accepted a symlinked parent path component." >&2
+    rm -rf "${fixture_root}" "${outside_root}"
+    return 1
+  fi
+  if ! printf '%s\n' "${fixture_output}" |
+    grep -Fq "Copilot skills path component must not be a symlink"; then
+    echo "Unexpected symlinked Copilot skills parent fixture failure: ${fixture_output}" >&2
+    rm -rf "${fixture_root}" "${outside_root}"
+    return 1
+  fi
+  rm -rf "${fixture_root}" "${outside_root}"
+}
+
 check_copilot_skill_scripts() {
   status "Checking Copilot skill scripts and declared paths"
   local skill_dir
@@ -789,7 +890,20 @@ if sys.version_info < (3, 9):
 
 root = Path(sys.argv[1]).resolve()
 skills = root / "home_files" / ".copilot" / "skills"
-skills_root = skills.resolve(strict=True)
+for current in (
+    root / "home_files",
+    root / "home_files" / ".copilot",
+    skills,
+):
+    if current.is_symlink():
+        raise SystemExit("Copilot skills path component must not be a symlink: {}".format(current))
+    if not current.is_dir():
+        raise SystemExit("Copilot skills path component must be a real directory: {}".format(current))
+    try:
+        Path(os.path.realpath(current)).relative_to(root)
+    except ValueError:
+        raise SystemExit("Copilot skills path escapes the repository checkout: {}".format(current))
+skills_root = Path(os.path.realpath(skills))
 operand = re.compile(
     r"(?<![\w./-])(?:references|scripts)/([A-Za-z0-9._-]+)\.(?:md|py)(?![\w./-])"
 )
@@ -915,6 +1029,7 @@ PY
     fi
     rm -rf "${fixture_root}"
 
+    check_copilot_skill_parent_symlink_fixture || return 1
     check_copilot_skill_linked_package_fixture || return 1
 
     fixture_root="$(validation_workspace copilot-skill-tests)" || return 1
@@ -1006,6 +1121,7 @@ check_copilot_setup_merges_experimental_default() {
   local tmp_home
   local tmp_bin
   local output
+  local external_settings
 
   tmp_home="$(validation_workspace copilot-settings-home)"
   tmp_bin="$(validation_workspace copilot-settings-bin)"
@@ -1074,6 +1190,35 @@ if settings.get("experimental") is not False:
 PY
   then
     echo "Expected Copilot setup to preserve explicit experimental=false." >&2
+    rm -rf "${tmp_home}" "${tmp_bin}"
+    return 1
+  fi
+
+  external_settings="${tmp_home}/user-managed-settings.json"
+  printf '%s\n' '{"model":"user-managed"}' > "${external_settings}"
+  rm "${tmp_home}/.copilot/settings.json"
+  ln -s "${external_settings}" "${tmp_home}/.copilot/settings.json"
+  if ! output="$(
+    env -u COPILOT_HOME \
+    HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
+    PATH="${tmp_bin}:${PATH}" \
+    DOTFILES_COPILOT_IMPECCABLE=0 \
+    helpers/copilot_setup.sh 2>&1
+  )"; then
+    echo "${output}" >&2
+    rm -rf "${tmp_home}" "${tmp_bin}"
+    return 1
+  fi
+  if [ ! -L "${tmp_home}/.copilot/settings.json" ] ||
+    [ "$(readlink "${tmp_home}/.copilot/settings.json")" != "${external_settings}" ]; then
+    echo "Expected Copilot setup to preserve the user-managed settings symlink." >&2
+    echo "${output}" >&2
+    rm -rf "${tmp_home}" "${tmp_bin}"
+    return 1
+  fi
+  if [ "$(cat "${external_settings}")" != '{"model":"user-managed"}' ]; then
+    echo "Expected Copilot setup not to overwrite the user-managed settings source." >&2
     rm -rf "${tmp_home}" "${tmp_bin}"
     return 1
   fi
@@ -1524,6 +1669,7 @@ check_claude_setup_merges_safe_defaults() {
   local tmp_home
   local tmp_bin
   local output
+  local external_settings
 
   tmp_home="$(validation_workspace claude-settings-home)"
   tmp_bin="$(validation_workspace claude-settings-bin)"
@@ -1640,6 +1786,32 @@ for key in ("cleanupPeriodDays", "effortLevel", "autoCompactEnabled", "useAutoMo
         raise SystemExit(f"expected missing default to be merged: {key}")
 PY
   then
+    rm -rf "${tmp_home}" "${tmp_bin}"
+    return 1
+  fi
+
+  external_settings="${tmp_home}/user-managed-settings.json"
+  printf '%s\n' '{"model":"user-managed"}' > "${external_settings}"
+  rm "${tmp_home}/.claude/settings.json"
+  ln -s "${external_settings}" "${tmp_home}/.claude/settings.json"
+  if ! output="$(
+    HOME="${tmp_home}" \
+    PATH="${tmp_bin}:${PATH}" \
+    helpers/claude_setup.sh 2>&1
+  )"; then
+    echo "${output}" >&2
+    rm -rf "${tmp_home}" "${tmp_bin}"
+    return 1
+  fi
+  if [ ! -L "${tmp_home}/.claude/settings.json" ] ||
+    [ "$(readlink "${tmp_home}/.claude/settings.json")" != "${external_settings}" ]; then
+    echo "Expected Claude setup to preserve the user-managed settings symlink." >&2
+    echo "${output}" >&2
+    rm -rf "${tmp_home}" "${tmp_bin}"
+    return 1
+  fi
+  if [ "$(cat "${external_settings}")" != '{"model":"user-managed"}' ]; then
+    echo "Expected Claude setup not to overwrite the user-managed settings source." >&2
     rm -rf "${tmp_home}" "${tmp_bin}"
     return 1
   fi

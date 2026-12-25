@@ -92,6 +92,11 @@ merge_claude_settings_defaults() {
     local source_path="$1"
     local target_path="$2"
 
+    if [ -L "${target_path}" ]; then
+        echo "Preserving user-managed symlink; skipping Claude settings defaults merge: ${target_path}"
+        return 0
+    fi
+
     if ! command -v python3 >/dev/null 2>&1; then
         echo "warning: python3 not found; skipping Claude settings defaults merge." >&2
         return 0
@@ -105,6 +110,9 @@ import sys
 import tempfile
 
 source_path, target_path = sys.argv[1], sys.argv[2]
+
+if os.path.islink(target_path):
+    raise SystemExit(0)
 
 with open(source_path, "r", encoding="utf-8") as source_file:
     source = json.load(source_file)

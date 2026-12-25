@@ -50,6 +50,11 @@ install_default_file() {
 ensure_experimental_default() {
     local target_path="$1"
 
+    if [ -L "${target_path}" ]; then
+        echo "Preserving user-managed symlink; skipping Copilot settings defaults merge: ${target_path}"
+        return 0
+    fi
+
     if ! command -v python3 >/dev/null 2>&1; then
         echo "warning: python3 not found; skipping Copilot settings defaults merge." >&2
         return 0
@@ -62,6 +67,9 @@ import sys
 import tempfile
 
 target_path = sys.argv[1]
+
+if os.path.islink(target_path):
+    raise SystemExit(0)
 
 with open(target_path, "r", encoding="utf-8") as target_file:
     target = json.load(target_file)
@@ -426,6 +434,8 @@ ensure_volta_supported_node() {
 
     major="$(volta_node_major_version)"
     if is_supported_node_major "${major}"; then
+        prepend_volta_bin
+        hash -r
         return 0
     fi
 
