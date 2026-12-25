@@ -34,8 +34,6 @@ extension_fixture_init() {
   cp "${BASE_DIR}/install" "${root}/install"
   cp "${BASE_DIR}/install-role" "${root}/install-role"
   cp "${BASE_DIR}/home_files/.bash_prompt" "${root}/home_files/.bash_prompt"
-  cp "${BASE_DIR}/home_files/bin/window-layout" \
-    "${root}/home_files/bin/window-layout"
   chmod +x "${root}/install" "${root}/install-role"
   printf '%s\n' '- shell: []' > "${root}/meta/base.yaml"
   printf '%s\n' '- shell: []' > "${root}/meta/roles/core.yaml"

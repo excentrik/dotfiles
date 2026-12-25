@@ -17,7 +17,6 @@ check_bash_3_2_compatibility() {
     install
     install-role
     home_files/.bash_prompt
-    home_files/bin/window-layout
   )
   local unsupported
 
@@ -65,8 +64,7 @@ check_bash_3_2_empty_array_compatibility() {
       install \
       install-role \
       generate_shortcuts_documentation.sh \
-      home_files/bin/window-layout
-  )"
+    )"
   if [ -n "${unsafe}" ]; then
     echo "Found unguarded empty-array expansion under Bash 3.2 nounset:" >&2
     echo "${unsafe}" >&2
@@ -110,7 +108,6 @@ check_bash_syntax() {
     helpers/validation/*.sh
     home_files/bin/copilot
     home_files/bin/mosh-tmux-session
-    home_files/bin/window-layout
     home_files/.bash_profile
     home_files/.bashrc
     home_files/.bash_aliases

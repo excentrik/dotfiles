@@ -18,7 +18,6 @@ source "${BASE_DIR}/helpers/validation/fixtures.sh"
 source "${BASE_DIR}/helpers/validation/extensions.sh"
 source "${BASE_DIR}/helpers/validation/integrations.sh"
 source "${BASE_DIR}/helpers/validation/links.sh"
-source "${BASE_DIR}/helpers/validation/window-layout.sh"
 source "${BASE_DIR}/helpers/validation/dispatch.sh"
 
 usage() {

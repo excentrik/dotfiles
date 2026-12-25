@@ -16,25 +16,6 @@ validation_dispatch_focused_mode() {
     return 0
   fi
 
-  if [ "${VALIDATE_WINDOW_LAYOUT_ONLY:-0}" -eq 1 ]; then
-    check_bash_syntax
-      check_window_layout_storage_permissions
-    check_window_layout_runtime_log_rotation
-    check_window_layout_partial_display_restore
-    check_window_layout_scheduler_contract
-    check_window_layout_scheduler_claim_race
-    check_window_layout_scheduler_restore_lock_wait
-    check_window_layout_scheduler_concurrent_publishers
-    check_window_layout_publication_lock_recovery
-    check_window_layout_reclaim_marker_signal_cleanup
-    check_window_layout_ownerless_lock
-    check_window_layout_uuid_layout_discovery
-    check_window_layout_restore_backup_recovery
-    check_window_layout_external_command_timeouts
-    VALIDATION_MODE_HANDLED=1
-    return 0
-  fi
-
   if [ "${VALIDATE_ZSH_NONINTERACTIVE_PATH_ONLY:-0}" -eq 1 ]; then
     check_zsh_noninteractive_path
     VALIDATION_MODE_HANDLED=1
@@ -267,22 +248,6 @@ validation_run_full_extension_checks() {
   check_submodule_bootstrap_precedes_yaml_parsing
 }
 
-validation_run_window_layout_suite() {
-  check_window_layout_storage_permissions
-  check_window_layout_runtime_log_rotation
-  check_window_layout_partial_display_restore
-  check_window_layout_scheduler_contract
-  check_window_layout_scheduler_claim_race
-  check_window_layout_scheduler_restore_lock_wait
-  check_window_layout_scheduler_concurrent_publishers
-  check_window_layout_publication_lock_recovery
-  check_window_layout_reclaim_marker_signal_cleanup
-  check_window_layout_ownerless_lock
-  check_window_layout_uuid_layout_discovery
-  check_window_layout_restore_backup_recovery
-  check_window_layout_external_command_timeouts
-}
-
 validation_run_full_suite() {
   local configs=()
   local config
@@ -297,7 +262,6 @@ validation_run_full_suite() {
   readonly SKILL_VALIDATE_PYTHON
 
   check_bash_syntax
-  validation_run_window_layout_suite
   check_python_syntax
   check_apt_messages
   check_zsh_syntax
