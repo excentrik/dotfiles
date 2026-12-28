@@ -1,0 +1,20 @@
+- defaults:
+    link:
+      create: true
+      relink: true
+      force: false
+      backup: false
+
+- apt:
+    - git
+    - python3
+
+- link:
+    ~/bin/rex-project: home_files/bin/rex-project
+
+- shell:
+  -
+    command: python3 helpers/rex_mcp_setup.py
+    description: Configure Superlogical MCP for Copilot CLI
+    stdout: true
+    stderr: true

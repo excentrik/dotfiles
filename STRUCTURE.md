@@ -190,6 +190,27 @@ profile, so the choice is explicit per environment.
 The optional `atuin` role is not enabled by any host profile. Opt in with
 `./install osx atuin` or `./install-role atuin`.
 
+The optional `rex` role is also absent from core host profiles. Select it
+explicitly with `./install-role rex` (or as an extra role for a host). It
+declares the existing `git` and `python3` platform prerequisites and links
+`home_files/bin/rex-project` to `~/bin/rex-project`. `helpers/rex_mcp_setup.py`
+uses an existing Copilot CLI to register only the public `superlogical` HTTP
+endpoint in user MCP configuration, without replacing existing entries or
+managing OAuth. The role does not install Rex, alter Rex or Windows settings,
+or create sessions. Configure the
+machine-local `REX_PROJECT_ROOT` export in `~/.extra`. The picker keeps private
+identity records under `${XDG_STATE_HOME:-$HOME/.local/state}/rex-projects`,
+defaults to manual Windows session selection, and requires both
+`REX_PROJECT_FOCUS=1` and separately enabled Windows Remote Control for
+automatic focus. `--client-id` accepts an explicit full client ID.
+
+The Rex link deliberately uses `force: false` and `backup: false`. Dotbot's
+`backup: true` moves an existing regular target to a timestamped
+`.dotbot-backup` path before linking, which would violate the installer's
+no-overwrite/no-relocation rule for a local `~/bin/rex-project`. A regular
+conflict therefore remains in place and causes the link operation to fail;
+existing symlinks may be relinked.
+
 ## Git configuration
 
 The `git` role force-links the managed `home_files/git/gitconfig` to `~/.gitconfig` with Dotbot backups enabled. Before that link is created, `helpers/git_setup.sh` preserves an existing user-owned `~/.gitconfig` as `~/.gitconfig_local` when the local include does not already exist.

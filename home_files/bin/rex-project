@@ -1,0 +1,1097 @@
+#!/usr/bin/env python3
+"""Pick a verified Git checkout and prepare one Rex session for it."""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import dataclasses
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+from typing import Any
+from urllib.parse import urlparse
+
+
+VERSION = 1
+REX_TIMEOUT = 10
+MAX_JSON_BYTES = 1024 * 1024
+FULL_ID = re.compile(r"^(session|client|window|block):(?=[0-9a-fA-F-]{8,}$)[0-9a-fA-F]+(?:-[0-9a-fA-F]+)*$")
+
+
+class ProjectError(Exception):
+    """An expected, actionable picker failure."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Project:
+    path: Path
+    git_dir: Path
+    checkout_stat: tuple[int, int]
+    git_stat: tuple[int, int]
+    identity: dict[str, Any]
+    identity_key: str
+    label: str
+
+
+@dataclasses.dataclass(frozen=True)
+class RexContext:
+    endpoint: str
+    host_id: str
+    account: str
+    api_revision: int
+    session_id: str | None
+    window_id: str | None
+    block_id: str | None
+
+    @property
+    def scope(self) -> dict[str, str]:
+        return {
+            "endpoint": self.endpoint,
+            "host_id": self.host_id,
+            "account": self.account,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class PreparedSession:
+    session_id: str
+    label: str
+
+
+def _contains_control(value: str) -> bool:
+    return any(ord(char) < 32 or ord(char) == 127 for char in value)
+
+
+def _bounded_string(value: Any, name: str, limit: int = 1024) -> str:
+    if not isinstance(value, str) or not value or len(value.encode()) > limit:
+        raise ProjectError(f"Rex returned an invalid {name}")
+    if _contains_control(value):
+        raise ProjectError(f"Rex returned an unsafe {name}")
+    return value
+
+
+def _full_id(value: Any, kind: str) -> str:
+    if not isinstance(value, str) or not FULL_ID.fullmatch(value) or not value.startswith(
+        kind + ":"
+    ):
+        raise ProjectError(f"Rex returned an invalid {kind} ID")
+    return value
+
+
+def _safe_git_environment() -> dict[str, str]:
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    return environment
+
+
+def _run_git(path: Path) -> list[str]:
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(path),
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--git-common-dir",
+                "--is-bare-repository",
+                "--is-inside-work-tree",
+            ],
+            env=_safe_git_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding=sys.getfilesystemencoding(),
+            errors="surrogateescape",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode:
+        return []
+    return result.stdout.removesuffix("\n").split("\n")
+
+
+def _display_name(path: Path) -> str:
+    return _terminal_text(path.name)
+
+
+def _display_path(path: Path) -> str:
+    return _terminal_text(str(path))
+
+
+def _terminal_text(value: str) -> str:
+    return "".join(
+        ascii(char)[1:-1] if not char.isprintable() else char for char in value
+    )
+
+
+def _identity_key(identity: dict[str, Any]) -> str:
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _project_from_path(path: Path, root: Path) -> Project | None:
+    try:
+        resolved = Path(os.path.realpath(path))
+        if resolved.parent != root:
+            return None
+        str(resolved).encode("utf-8")
+        if not resolved.is_dir():
+            return None
+        lines = _run_git(resolved)
+        if len(lines) != 5:
+            return None
+        top_level = Path(os.path.realpath(lines[0]))
+        git_dir = Path(os.path.realpath(lines[1]))
+        common_dir = Path(os.path.realpath(lines[2]))
+        if top_level != resolved or not git_dir.is_absolute() or not common_dir.is_absolute():
+            return None
+        if lines[3] != "false" or lines[4] != "true":
+            return None
+        checkout_stat = os.stat(resolved)
+        git_stat = os.stat(git_dir)
+        common_stat = os.stat(common_dir)
+        identity = {
+            "path": str(resolved),
+            "git_dir": str(git_dir),
+            "git_common_dir": str(common_dir),
+            "checkout_dev": checkout_stat.st_dev,
+            "checkout_ino": checkout_stat.st_ino,
+            "git_dir_dev": git_stat.st_dev,
+            "git_dir_ino": git_stat.st_ino,
+            "git_common_dev": common_stat.st_dev,
+            "git_common_ino": common_stat.st_ino,
+        }
+        key = _identity_key(identity)
+        label = f"{_display_name(resolved)} [{key[:10]}]"
+        encoded_label = label.encode()
+        if len(encoded_label) > 128:
+            label = encoded_label[:115].decode("utf-8", "ignore") + f" [{key[:10]}]"
+        return Project(
+            path=resolved,
+            git_dir=git_dir,
+            checkout_stat=(checkout_stat.st_dev, checkout_stat.st_ino),
+            git_stat=(git_stat.st_dev, git_stat.st_ino),
+            identity=identity,
+            identity_key=key,
+            label=label,
+        )
+    except (OSError, ValueError):
+        return None
+
+
+def discover_projects(root_value: str | None = None) -> tuple[Path, list[Project]]:
+    raw_root = root_value if root_value is not None else os.environ.get("REX_PROJECT_ROOT")
+    if not raw_root:
+        raise ProjectError("REX_PROJECT_ROOT must name the immediate checkout root")
+    if _contains_control(raw_root):
+        raise ProjectError("REX_PROJECT_ROOT contains control characters")
+    root = Path(os.path.realpath(os.path.abspath(os.path.expanduser(raw_root))))
+    if not root.is_dir():
+        raise ProjectError("REX_PROJECT_ROOT is not an existing directory")
+
+    projects: list[Project] = []
+    seen: set[Path] = set()
+    try:
+        entries = sorted(os.scandir(root), key=lambda entry: (entry.name.casefold(), entry.name))
+    except OSError as error:
+        raise ProjectError("cannot read REX_PROJECT_ROOT") from error
+    for entry in entries:
+        try:
+            candidate = Path(entry.path)
+            resolved = Path(os.path.realpath(candidate))
+            if resolved.parent != root or resolved in seen:
+                continue
+            project = _project_from_path(candidate, root)
+            if project is not None:
+                seen.add(project.path)
+                projects.append(project)
+        except OSError:
+            continue
+    return root, projects
+
+
+def _filtered_projects(projects: list[Project], query: str) -> list[Project]:
+    needle = query.casefold()
+    return [
+        project
+        for project in projects
+        if needle in project.label.casefold() or needle in str(project.path).casefold()
+    ]
+
+
+def choose_project(projects: list[Project]) -> Project | None:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ProjectError("interactive selection requires a terminal")
+    if not projects:
+        return None
+
+    try:
+        curses.set_escdelay(1000)
+    except AttributeError:
+        pass
+
+    def picker(screen: Any) -> Project | None:
+        curses.curs_set(0)
+        screen.keypad(False)
+        curses.raw()
+        screen.timeout(100)
+
+        def read_key() -> Any:
+            try:
+                key = screen.get_wch()
+            except curses.error:
+                return None
+            if key != "\x1b":
+                return key
+            try:
+                prefix = screen.get_wch()
+                suffix = screen.get_wch() if prefix in ("[", "O") else None
+            except curses.error:
+                return "\x1b"
+            if prefix in ("[", "O"):
+                return {
+                    "A": curses.KEY_UP,
+                    "B": curses.KEY_DOWN,
+                    "C": curses.KEY_RIGHT,
+                    "D": curses.KEY_LEFT,
+                }.get(suffix, "\x1b")
+            return "\x1b"
+
+        query = ""
+        selected = 0
+        while True:
+            matches = _filtered_projects(projects, query)
+            if matches:
+                selected = min(selected, len(matches) - 1)
+            else:
+                selected = 0
+            screen.erase()
+            height, width = screen.getmaxyx()
+            def draw(row: int, text: str) -> None:
+                if row >= height or width < 2:
+                    return
+                try:
+                    screen.addnstr(row, 0, text, width - 1)
+                except curses.error:
+                    # Wide characters can reach the last terminal cell.
+                    pass
+
+            draw(0, "Project: " + query)
+            draw(1, "Enter select  Esc/Ctrl-C cancel  ↑/↓ move")
+            visible = max(1, height - 3)
+            start = max(0, selected - visible + 1)
+            for row, project in enumerate(matches[start : start + visible], start=2):
+                marker = "> " if start + row - 2 == selected else "  "
+                draw(row, marker + project.label)
+            if not matches:
+                draw(2, "No matching projects")
+            screen.refresh()
+            key = read_key()
+            if key is None or key == -1:
+                continue
+            if key in ("\x1b", "\x03"):
+                return None
+            if key in ("\n", "\r", curses.KEY_ENTER):
+                return matches[selected] if matches else None
+            if key in (curses.KEY_UP, "\x10"):
+                selected = max(0, selected - 1)
+            elif key in (curses.KEY_DOWN, "\x0e"):
+                selected = min(max(0, len(matches) - 1), selected + 1)
+            elif key in (curses.KEY_BACKSPACE, "\b", "\x7f"):
+                query = query[:-1]
+            elif isinstance(key, str) and key.isprintable():
+                query += key
+
+    try:
+        return curses.wrapper(picker)
+    except curses.error as error:
+        raise ProjectError("the terminal does not support the Rex project picker") from error
+
+
+def _state_path(projects: list[Project]) -> Path:
+    raw_base = os.environ.get("XDG_STATE_HOME")
+    base = Path(raw_base).expanduser() if raw_base else Path.home() / ".local" / "state"
+    if not base.is_absolute():
+        raise ProjectError("XDG_STATE_HOME must be an absolute path")
+    state = Path(os.path.abspath(base / "rex-projects"))
+    for project in projects:
+        try:
+            state.relative_to(project.path)
+        except ValueError:
+            continue
+        raise ProjectError("Rex project state cannot be inside a Git worktree")
+    return state
+
+
+def _reject_symlink_components(path: Path) -> None:
+    current = Path(path.anchor)
+    for component in path.parts[1:]:
+        current /= component
+        if os.path.lexists(current) and os.path.islink(current):
+            raise ProjectError("Rex project state contains an unsafe symlink")
+
+
+def _existing_parent(path: Path) -> Path:
+    current = path
+    while not os.path.lexists(current):
+        parent = current.parent
+        if parent == current:
+            return current
+        current = parent
+    return current
+
+
+def _state_is_in_git_worktree(path: Path) -> bool:
+    existing = _existing_parent(path)
+    # Git cannot report a working-tree root from within its own .git directory.
+    for ancestor in (existing, *existing.parents):
+        if ancestor.name == ".git" or len(_run_git(ancestor)) == 5:
+            return True
+    return False
+
+
+def _check_private_directory(path: Path, create: bool) -> None:
+    _reject_symlink_components(path)
+    if _state_is_in_git_worktree(path):
+        raise ProjectError("Rex project state cannot be inside a Git worktree")
+    if os.path.lexists(path):
+        if path.is_symlink() or not path.is_dir():
+            raise ProjectError("Rex project state is not a private directory")
+        info = os.stat(path)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ProjectError("Rex project state directory has unsafe ownership or mode")
+    elif create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def _check_state_file(path: Path) -> None:
+    if not os.path.lexists(path):
+        return
+    info = os.lstat(path)
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise ProjectError("Rex project state contains an unsafe file")
+
+
+_MISSING = object()
+
+
+def _load_json(path: Path) -> Any:
+    _check_state_file(path)
+    if not os.path.lexists(path):
+        return _MISSING
+    try:
+        if path.stat().st_size > MAX_JSON_BYTES:
+            raise ProjectError("Rex project state is too large")
+        with path.open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError, UnicodeError) as error:
+        raise ProjectError("Rex project state is invalid") from error
+
+
+def _atomic_json(path: Path, value: Any) -> None:
+    _check_state_file(path)
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    temporary: str | None = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
+        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError as error:
+        raise ProjectError("could not publish Rex project state") from error
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+class StateLock:
+    def __init__(self, path: Path):
+        self.path = path
+        self.handle: Any = None
+
+    def __enter__(self) -> "StateLock":
+        _check_state_file(self.path)
+        try:
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.path, flags, 0o600)
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+            ):
+                os.close(fd)
+                raise ProjectError("Rex project lock has unsafe ownership or mode")
+            self.handle = os.fdopen(fd, "a+")
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+            return self
+        except ProjectError:
+            raise
+        except OSError as error:
+            raise ProjectError("could not lock Rex project state") from error
+
+    def __exit__(self, *_: Any) -> None:
+        if self.handle is not None:
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            self.handle.close()
+
+
+class Rex:
+    def __init__(self, executable: str, context: RexContext):
+        self.executable = executable
+        self.context = context
+
+    def call(self, method: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        payload = json.dumps(arguments, separators=(",", ":"))
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("REX_") and not key.startswith("GIT_")
+        }
+        command = [
+            self.executable,
+            "--autostart=false",
+            "--server",
+            self.context.endpoint,
+            "--timeout",
+            f"{REX_TIMEOUT}s",
+            "api",
+            "call",
+            method,
+            "-",
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                env=environment,
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=REX_TIMEOUT + 2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ProjectError(f"Rex {method} did not complete") from error
+        if result.returncode:
+            raise ProjectError(f"Rex rejected {method}")
+        try:
+            response = json.loads(result.stdout)
+        except (ValueError, TypeError) as error:
+            raise ProjectError(f"Rex returned invalid data for {method}") from error
+        if not isinstance(response, dict):
+            raise ProjectError(f"Rex returned invalid data for {method}")
+        return response
+
+
+def get_context(executable: str) -> RexContext:
+    environment = os.environ.copy()
+    command = [executable, "--autostart=false", "whoami", "--json"]
+    try:
+        result = subprocess.run(
+            command,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=REX_TIMEOUT + 2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ProjectError("cannot inspect the local Rex context") from error
+    if result.returncode:
+        raise ProjectError("cannot inspect the local Rex context")
+    try:
+        response = json.loads(result.stdout)
+    except (ValueError, TypeError) as error:
+        raise ProjectError("Rex returned invalid identity data") from error
+    if not isinstance(response, dict):
+        raise ProjectError("Rex returned invalid identity data")
+    endpoint = _bounded_string(response.get("endpoint"), "Rex endpoint")
+    parsed = urlparse(endpoint)
+    if (
+        parsed.scheme != "unix"
+        or parsed.netloc
+        or not parsed.path.startswith("/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ProjectError("Rex project picker requires the local Unix Rex endpoint")
+    host_id = _bounded_string(response.get("host_id"), "Rex host identity")
+    account_value = response.get("account")
+    if not isinstance(account_value, str) or _contains_control(account_value):
+        raise ProjectError("Rex returned an invalid account identity")
+    api_revision = response.get("api_revision")
+    if type(api_revision) is not int or api_revision < 31:
+        raise ProjectError("the Rex project pilot requires API revision 31 or later")
+
+    def optional_id(name: str, kind: str) -> str | None:
+        value = response.get(name)
+        if value is None:
+            return None
+        return _full_id(value, kind)
+
+    return RexContext(
+        endpoint=endpoint,
+        host_id=host_id,
+        account=account_value,
+        api_revision=api_revision,
+        session_id=optional_id("session_id", "session"),
+        window_id=optional_id("window_id", "window"),
+        block_id=optional_id("block_id", "block"),
+    )
+
+
+def _validate_registry(data: Any) -> list[dict[str, Any]]:
+    if data is _MISSING:
+        return []
+    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(
+        data.get("records"), list
+    ):
+        raise ProjectError("Rex project registry is invalid")
+    records: list[dict[str, Any]] = []
+    identities: set[str] = set()
+    sessions: set[str] = set()
+    for record in data["records"]:
+        if not isinstance(record, dict):
+            raise ProjectError("Rex project registry is invalid")
+        identity_key = record.get("identity_key")
+        session_id = record.get("session_id")
+        if (
+            not isinstance(identity_key, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", identity_key)
+            or not isinstance(record.get("identity"), dict)
+            or not isinstance(record.get("scope"), dict)
+            or not isinstance(record.get("label"), str)
+            or not isinstance(record.get("transaction_id"), str)
+            or not record["transaction_id"]
+        ):
+            raise ProjectError("Rex project registry is invalid")
+        _full_id(session_id, "session")
+        if _identity_key(record["identity"]) != identity_key:
+            raise ProjectError("Rex project registry has an invalid checkout identity")
+        if (
+            len(record["label"].encode()) > 128
+            or not record["label"]
+            or _contains_control(record["label"])
+            or len(record["transaction_id"].encode()) > 128
+            or _contains_control(record["transaction_id"])
+        ):
+            raise ProjectError("Rex project registry is invalid")
+        scope = record["scope"]
+        if set(scope) != {"endpoint", "host_id", "account"} or any(
+            not isinstance(scope.get(key), str)
+            or len(scope[key].encode()) > 1024
+            or _contains_control(scope[key])
+            for key in scope
+        ):
+            raise ProjectError("Rex project registry is invalid")
+        if identity_key in identities or session_id in sessions:
+            raise ProjectError("Rex project registry has duplicate ownership")
+        identities.add(identity_key)
+        sessions.add(session_id)
+        records.append(record)
+    return records
+
+
+def _validate_pending(data: Any) -> dict[str, Any] | None:
+    if data is _MISSING:
+        return None
+    if not isinstance(data, dict) or data.get("version") != VERSION:
+        raise ProjectError("Rex project pending transaction is invalid")
+    for key in ("transaction_id", "idempotency_key", "identity_key", "identity", "scope", "label"):
+        if key not in data:
+            raise ProjectError("Rex project pending transaction is invalid")
+    if not isinstance(data["transaction_id"], str) or not data["transaction_id"]:
+        raise ProjectError("Rex project pending transaction is invalid")
+    if not isinstance(data["idempotency_key"], str) or not data["idempotency_key"]:
+        raise ProjectError("Rex project pending transaction is invalid")
+    if not isinstance(data["identity_key"], str) or not re.fullmatch(
+        r"[0-9a-f]{64}", data["identity_key"]
+    ):
+        raise ProjectError("Rex project pending transaction is invalid")
+    if not isinstance(data["identity"], dict) or not isinstance(data["scope"], dict):
+        raise ProjectError("Rex project pending transaction is invalid")
+    if _identity_key(data["identity"]) != data["identity_key"]:
+        raise ProjectError("Rex project pending transaction has an invalid checkout identity")
+    if (
+        not isinstance(data["label"], str)
+        or not data["label"]
+        or len(data["label"].encode()) > 128
+        or _contains_control(data["label"])
+        or len(data["transaction_id"].encode()) > 128
+        or _contains_control(data["transaction_id"])
+        or len(data["idempotency_key"].encode()) > 128
+        or _contains_control(data["idempotency_key"])
+    ):
+        raise ProjectError("Rex project pending transaction is invalid")
+    scope = data["scope"]
+    if set(scope) != {"endpoint", "host_id", "account"} or any(
+        not isinstance(scope.get(key), str)
+        or len(scope[key].encode()) > 1024
+        or _contains_control(scope[key])
+        for key in scope
+    ):
+        raise ProjectError("Rex project pending transaction is invalid")
+    if "session_id" in data:
+        _full_id(data["session_id"], "session")
+        if not isinstance(data.get("layout_verified"), bool):
+            raise ProjectError("Rex project pending transaction is invalid")
+    return data
+
+
+def _remove_file(path: Path) -> None:
+    _check_state_file(path)
+    try:
+        path.unlink()
+        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise ProjectError("could not clear Rex project pending state") from error
+
+
+def _live_sessions(rex: Rex) -> list[dict[str, str]]:
+    response = rex.call("session.list", {})
+    if "sessions" not in response:
+        raise ProjectError("Rex returned an invalid session list")
+    sessions = response["sessions"]
+    if sessions is None:
+        return []
+    if not isinstance(sessions, list):
+        raise ProjectError("Rex returned an invalid session list")
+    result: list[dict[str, str]] = []
+    ids = set()
+    for session in sessions:
+        if not isinstance(session, dict):
+            raise ProjectError("Rex returned an invalid session list")
+        session_id = _full_id(session.get("session_id"), "session")
+        label = session.get("label")
+        if session_id in ids or not isinstance(label, str):
+            raise ProjectError("Rex returned an invalid or duplicate session")
+        ids.add(session_id)
+        result.append({"session_id": session_id, "label": label})
+    return result
+
+
+def _creator_supports_cwd(rex: Rex) -> None:
+    response = rex.call("block_creator.list", {})
+    creators = response.get("creators")
+    if not isinstance(creators, list):
+        raise ProjectError("Rex does not expose terminal block creators")
+    for creator in creators:
+        if not isinstance(creator, dict) or creator.get("name") != "com.superlogical.terminal":
+            continue
+        for flavor in creator.get("flavors") or []:
+            if not isinstance(flavor, dict) or flavor.get("flavor") != "com.superlogical.terminal.shell":
+                continue
+            schema = flavor.get("options_schema")
+            if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+                cwd = schema["properties"].get("cwd")
+                if isinstance(cwd, dict) and cwd.get("type") == "string":
+                    return
+    raise ProjectError("Rex terminal shells do not support a working directory")
+
+
+def _create_session(
+    rex: Rex,
+    project: Project,
+    scope: dict[str, str],
+    label: str,
+    pending_path: Path,
+    registry_path: Path,
+    records: list[dict[str, Any]],
+) -> str:
+    _creator_supports_cwd(rex)
+    transaction_id = uuid.uuid4().hex
+    idempotency_key = f"rex-project:{transaction_id}"
+    pending = {
+        "version": VERSION,
+        "transaction_id": transaction_id,
+        "idempotency_key": idempotency_key,
+        "identity_key": project.identity_key,
+        "identity": project.identity,
+        "scope": scope,
+        "label": label,
+    }
+    _atomic_json(pending_path, pending)
+    try:
+        response = rex.call(
+            "session.create",
+            {
+                "idempotency_key": idempotency_key,
+                "label": label,
+                "initial_windows": [
+                    {
+                        "window_label": label,
+                        "layout": {
+                            "block": {
+                                "flavor": "com.superlogical.terminal.shell",
+                                "options": {"cwd": str(project.path)},
+                            }
+                        },
+                    }
+                ],
+            },
+        )
+        session_id = _full_id(response.get("session_id"), "session")
+        pending.update(session_id=session_id, layout_verified=False)
+        _atomic_json(pending_path, pending)
+        windows = response.get("initial_windows")
+        if (
+            not isinstance(windows, list)
+            or len(windows) != 1
+            or not isinstance(windows[0], dict)
+            or not _full_id(windows[0].get("window_id"), "window")
+            or not isinstance(windows[0].get("block_ids"), list)
+            or len(windows[0]["block_ids"]) != 1
+            or not (
+                isinstance(windows[0]["block_ids"][0], str)
+                and FULL_ID.fullmatch(windows[0]["block_ids"][0])
+                and windows[0]["block_ids"][0].startswith("block:")
+            )
+        ):
+            raise ProjectError("Rex created an uncertain session layout; pending state was retained")
+        pending["layout_verified"] = True
+        _atomic_json(pending_path, pending)
+        records[:] = [record for record in records if record["identity_key"] != project.identity_key]
+        records.append(
+            {
+                "identity_key": project.identity_key,
+                "identity": project.identity,
+                "scope": scope,
+                "label": label,
+                "session_id": session_id,
+                "transaction_id": transaction_id,
+            }
+        )
+        _atomic_json(registry_path, {"version": VERSION, "records": records})
+        _remove_file(pending_path)
+        return session_id
+    except ProjectError:
+        raise ProjectError(
+            f"Rex session creation did not finish; check Rex and {_display_path(pending_path)} before retrying"
+        ) from None
+
+
+def _same_checkout_location(identity: dict[str, Any], project: Project) -> bool:
+    if identity.get("path") == str(project.path):
+        return True
+    # Either inode alone can be recycled or shared with a different checkout.
+    return (
+        (identity.get("checkout_dev"), identity.get("checkout_ino")) == project.checkout_stat
+        and (identity.get("git_dir_dev"), identity.get("git_dir_ino")) == project.git_stat
+    )
+
+
+def prepare_session(project: Project, context: RexContext, executable: str) -> PreparedSession:
+    state = _state_path([project])
+    _check_private_directory(state, create=True)
+    lock_path = state / "lock"
+    registry_path = state / "registry.json"
+    pending_path = state / "pending.json"
+    rex = Rex(executable, context)
+    with StateLock(lock_path):
+        records = _validate_registry(_load_json(registry_path))
+        pending = _validate_pending(_load_json(pending_path))
+        live = _live_sessions(rex)
+        live_by_id = {session["session_id"]: session for session in live}
+        live_labels = {session["label"] for session in live}
+        candidate_labels = {project.label, project.path.name}
+
+        current = _project_from_path(project.path, project.path.parent)
+        if current is None or current.identity != project.identity:
+            raise ProjectError("the selected checkout changed before Rex preparation")
+
+        record = next(
+            (entry for entry in records if entry["identity_key"] == project.identity_key),
+            None,
+        )
+        if any(
+            entry["identity_key"] != project.identity_key
+            and _same_checkout_location(entry["identity"], project)
+            for entry in records
+        ):
+            raise ProjectError(
+                "the checkout was moved, replaced, or its filesystem identity changed; "
+                f"check Rex and {_display_path(registry_path)} before retrying"
+            )
+        if record is not None and (record["identity"] != project.identity or record["scope"] != context.scope):
+            raise ProjectError("the selected checkout does not match its recorded checkout or Rex host/account")
+
+        if pending is not None:
+            pending_file = _display_path(pending_path)
+            if (
+                pending["identity_key"] != project.identity_key
+                or pending["identity"] != project.identity
+                or pending["scope"] != context.scope
+            ):
+                if (
+                    record is not None
+                    and not _same_checkout_location(pending["identity"], project)
+                    and record["session_id"] in live_by_id
+                ):
+                    session_id = record["session_id"]
+                    return PreparedSession(session_id, live_by_id[session_id]["label"])
+                raise ProjectError(
+                    f"another Rex creation is pending; check Rex and {pending_file} before creating a session"
+                )
+            if pending.get("session_id") is None:
+                raise ProjectError(f"an unresolved Rex creation is pending; check Rex and {pending_file}")
+            if pending.get("layout_verified") is not True:
+                raise ProjectError(f"a Rex creation has an unverified layout; check Rex and {pending_file}")
+            pending_session = pending["session_id"]
+            matching = [
+                record
+                for record in records
+                if record.get("transaction_id") == pending["transaction_id"]
+            ]
+            if pending_session not in live_by_id:
+                raise ProjectError(f"the pending Rex session is no longer live; check {pending_file}")
+            if matching:
+                if (
+                    len(matching) != 1
+                    or matching[0]["session_id"] != pending_session
+                    or matching[0]["identity"] != project.identity
+                    or matching[0]["scope"] != context.scope
+                ):
+                    raise ProjectError(f"Rex project pending and registry records conflict; check {pending_file}")
+                _remove_file(pending_path)
+            else:
+                if any(
+                    (entry is record and entry["session_id"] != pending_session
+                     and entry["session_id"] in live_by_id)
+                    or (entry is not record and entry["session_id"] == pending_session)
+                    for entry in records
+                ):
+                    raise ProjectError(f"Rex project creation has conflicting live sessions; check {pending_file}")
+                records[:] = [entry for entry in records if entry is not record]
+                records.append(
+                    {
+                        "identity_key": pending["identity_key"],
+                        "identity": pending["identity"],
+                        "scope": pending["scope"],
+                        "label": pending["label"],
+                        "session_id": pending_session,
+                        "transaction_id": pending["transaction_id"],
+                    }
+                )
+                _atomic_json(registry_path, {"version": VERSION, "records": records})
+                _remove_file(pending_path)
+            return PreparedSession(pending_session, live_by_id[pending_session]["label"])
+
+        if record is not None:
+            session_id = record["session_id"]
+            if session_id in live_by_id:
+                return PreparedSession(session_id, live_by_id[session_id]["label"])
+            if live_labels & (candidate_labels | {record["label"]}):
+                raise ProjectError("a live unregistered Rex session conflicts with this project label")
+            session_id = _create_session(
+                rex,
+                project,
+                context.scope,
+                record["label"],
+                pending_path,
+                registry_path,
+                records,
+            )
+            return PreparedSession(session_id, record["label"])
+
+        if live_labels & candidate_labels:
+            raise ProjectError("a live unregistered Rex session conflicts with this project label")
+        session_id = _create_session(
+            rex,
+            project,
+            context.scope,
+            project.label,
+            pending_path,
+            registry_path,
+            records,
+        )
+        return PreparedSession(session_id, project.label)
+
+
+def _client_is_connected(client: dict[str, Any]) -> bool:
+    return client.get("connection_state") not in ("lost", "disconnected")
+
+
+def _verified_client(rex: Rex, context: RexContext, explicit_id: str | None) -> str:
+    if explicit_id is not None and (
+        not FULL_ID.fullmatch(explicit_id) or not explicit_id.startswith("client:")
+    ):
+        raise ProjectError("--client-id must be a full client ID")
+    arguments: dict[str, Any] = {"kinds": ["app"]}
+    if explicit_id is None:
+        if context.session_id is None:
+            raise ProjectError("automatic focus needs a Rex launching session or an explicit client ID")
+        arguments["session_id"] = context.session_id
+    clients_response = rex.call("client.list", arguments)
+    clients = clients_response.get("clients")
+    if not isinstance(clients, list):
+        raise ProjectError("Rex returned an invalid client list")
+    if explicit_id is not None:
+        clients = [
+            client
+            for client in clients
+            if isinstance(client, dict) and client.get("client_id") == explicit_id
+        ]
+    elif len(clients) != 1:
+        raise ProjectError("automatic focus is ambiguous; use a full Windows app client ID")
+    if len(clients) != 1 or not isinstance(clients[0], dict):
+        raise ProjectError("the requested Rex app client is not connected")
+    client = clients[0]
+    client_id = _full_id(client.get("client_id"), "client")
+    if not _client_is_connected(client):
+        raise ProjectError("the requested Rex app client is not connected")
+    info = client.get("info")
+    if (
+        not isinstance(info, dict)
+        or info.get("kind") != "app"
+        or info.get("platform") != "windows"
+    ):
+        raise ProjectError("the requested client is not a verified Windows Rex app")
+    inspected = rex.call("client.inspect", {"client_id": client_id})
+    actions = inspected.get("actions")
+    if not isinstance(actions, list):
+        raise ProjectError("the requested Rex app did not advertise actions")
+    action = next(
+        (
+            item
+            for item in actions
+            if isinstance(item, dict) and item.get("name") == "session.select"
+        ),
+        None,
+    )
+    if not isinstance(action, dict):
+        raise ProjectError("the requested Rex app does not support session selection")
+    schema = action.get("args")
+    if (
+        not isinstance(schema, dict)
+        or not isinstance(schema.get("required"), list)
+        or "session_id" not in schema["required"]
+    ):
+        raise ProjectError("the Rex app session selection contract is unsupported")
+    return client_id
+
+
+def focus_session(
+    prepared: PreparedSession,
+    context: RexContext,
+    executable: str,
+    explicit_client_id: str | None,
+) -> None:
+    rex = Rex(executable, context)
+    client_id = _verified_client(rex, context, explicit_client_id)
+    rex.call(
+        "client.perform",
+        {
+            "client_id": client_id,
+            "action": "session.select",
+            "args": {"session_id": prepared.session_id},
+            "origin": "cli",
+            "timeout_ms": 10000,
+        },
+    )
+
+
+def _print_projects(root: Path, projects: list[Project]) -> None:
+    if not projects:
+        print(f"No verified Git checkouts under {_display_path(root)}")
+        return
+    for project in projects:
+        print(f"{project.label}\t{_display_path(project.path)}")
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="rex-project")
+    parser.add_argument("--list", action="store_true", help="list verified checkouts without Rex access")
+    parser.add_argument("--client-id", help="use this full Windows Rex app client ID when focusing")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    try:
+        root, projects = discover_projects()
+        if args.list:
+            _print_projects(root, projects)
+            return 0
+        if not projects:
+            _print_projects(root, projects)
+            return 0
+        selected = choose_project(projects)
+        if selected is None:
+            return 0
+        executable = shutil.which("rex")
+        if executable is None:
+            raise ProjectError("the Rex CLI is not installed")
+        context = get_context(executable)
+        if not all((context.session_id, context.window_id, context.block_id)):
+            raise ProjectError("run the picker from a terminal in the local Rex server")
+        prepared = prepare_session(selected, context, executable)
+        label = _terminal_text(prepared.label)
+        print(f"Prepared {label} in Rex session {prepared.session_id}")
+        if os.environ.get("REX_PROJECT_FOCUS") == "1":
+            try:
+                focus_session(prepared, context, executable, args.client_id)
+            except ProjectError as error:
+                raise ProjectError(
+                    f"automatic focus did not complete ({error}); select the prepared session "
+                    "manually in Windows Rex and check its Remote Control setting"
+                ) from error
+            print("Requested Windows Rex focus")
+        elif args.client_id:
+            print("Automatic focus is disabled; set REX_PROJECT_FOCUS=1 to use --client-id")
+        else:
+            print("Select the prepared session manually in Windows Rex")
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except ProjectError as error:
+        print(f"rex-project: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

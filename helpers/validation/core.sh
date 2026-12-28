@@ -202,7 +202,103 @@ check_host_helper_layout() {
 
 check_python_syntax() {
   status "Checking Python syntax"
-  "${VALIDATE_PYTHON}" -m py_compile dotbot-apt/apt.py dotbot-role-deps/role_deps.py
+  "${VALIDATE_PYTHON}" - <<'PY'
+from pathlib import Path
+
+for name in (
+    "dotbot-apt/apt.py",
+    "dotbot-role-deps/role_deps.py",
+    "home_files/bin/rex-project",
+    "helpers/rex_mcp_setup.py",
+    "helpers/test_rex_project_picker.py",
+):
+    source = Path(name).read_text(encoding="utf-8")
+    compile(source, name, "exec")
+PY
+}
+
+check_rex_project_picker() {
+  status "Checking Rex project picker"
+  local tmp_home
+  local output
+
+  tmp_home="$(validation_workspace rex-project-home)"
+  if ! output="$(
+    HOME="${tmp_home}" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    "${VALIDATE_PYTHON}" helpers/test_rex_project_picker.py 2>&1
+  )"; then
+    echo "Rex project picker tests failed: ${output}" >&2
+    return 1
+  fi
+
+  if ! output="$(
+    HOME="${tmp_home}" \
+    COPILOT_HOME="${tmp_home}/copilot" \
+    DOTFILES_EXTENSIONS_MODE=normal \
+    PYTHONDONTWRITEBYTECODE=1 \
+    ./install-role rex --dry-run --exit-on-failure 2>&1
+  )"; then
+    echo "Expected direct Rex role dry-run to pass: ${output}" >&2
+    return 1
+  fi
+  if ! grep -Fq "home_files/bin/rex-project" <<< "${output}" ||
+    ! grep -Fq "python3 helpers/rex_mcp_setup.py" <<< "${output}" ||
+    [ -e "${tmp_home}/bin" ] || [ -L "${tmp_home}/bin" ] ||
+    [ -e "${tmp_home}/copilot" ]; then
+    echo "Expected Rex role to preview the link and MCP setup without applying them: ${output}" >&2
+    return 1
+  fi
+
+  "${VALIDATE_PYTHON}" - "${tmp_home}" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+home = Path(sys.argv[1])
+stub = home / "copilot"
+stub.write_text(f"#!{sys.executable}\n" + '''
+import json, os, sys
+from pathlib import Path
+path = Path(os.environ["COPILOT_HOME"]) / "mcp-config.json"
+config = json.loads(path.read_text())
+entries = config["mcpServers"]
+if sys.argv[1:] == ["mcp", "get", "superlogical", "--json"]:
+    if "superlogical" not in entries:
+        sys.exit(1)
+    print(json.dumps({"superlogical": dict(entries["superlogical"], source="user")}))
+elif sys.argv[1:6] == ["mcp", "add", "--transport", "http", "superlogical"] and len(sys.argv) == 7:
+    assert "superlogical" not in entries
+    entries["superlogical"] = {"type": "http", "url": sys.argv[6]}
+    path.write_text(json.dumps(config))
+else:
+    sys.exit("unexpected Copilot command")
+''')
+stub.chmod(0o700)
+config_home = home / "config"
+config_home.mkdir()
+config = config_home / "mcp-config.json"
+unrelated = {"type": "http", "url": "https://example.invalid/mcp", "tools": ["sample"]}
+data = {"mcpServers": {"unrelated": unrelated}, "extra": True}
+config.write_text(json.dumps(data))
+env = dict(os.environ, HOME=str(home), COPILOT_HOME=str(config_home), PATH=str(home))
+command = [sys.executable, "helpers/rex_mcp_setup.py"]
+subprocess.run(command, env=env, check=True)
+data["mcpServers"]["superlogical"] = {
+    "type": "http", "url": "https://www.superlogical.com/rex/community-mcp",
+}
+assert json.loads(config.read_text()) == data
+before = config.read_bytes()
+subprocess.run(command, env=env, check=True)
+assert config.read_bytes() == before
+data["mcpServers"]["superlogical"]["url"] = "https://example.invalid/other"
+config.write_text(json.dumps(data))
+before = config.read_bytes()
+assert subprocess.run(command, env=env).returncode != 0
+assert config.read_bytes() == before
+PY
 }
 
 check_apt_messages() {
