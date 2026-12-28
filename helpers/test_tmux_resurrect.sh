@@ -11,6 +11,7 @@ for command in tmux-plugins tmux-resurrect-guard; do
 done
 workspace="$(mktemp -d "${TMPDIR:-/tmp}/tmux-guard-test-XXXXXXXX")"
 trap 'rm -rf -- "$workspace"' EXIT
+workspace="$(cd "$workspace" && pwd -P)"
 export HOME="$workspace/home"
 export MOCK_STATE="$workspace/state"
 mkdir -p "$HOME/.tmux/plugins/tmux-resurrect/scripts" "$HOME/bin" "$MOCK_STATE" "$workspace/bin"
@@ -31,7 +32,13 @@ case "$1" in
   -V) printf 'tmux 3.4\n' ;;
   has-session) test -f "$MOCK_STATE/server" ;;
   wait-for|bind-key) ;;
-  display-message) cat "$MOCK_STATE/started" ;;
+  display-message)
+    if [ "${2:-}" = -p ]; then
+      cat "$MOCK_STATE/started"
+    else
+      printf '%s\n' "${2:-}" >> "$MOCK_STATE/messages"
+    fi
+    ;;
   show-option)
     case "$3" in
       @resurrect-dir) cat "$MOCK_STATE/directory" ;;
@@ -69,8 +76,15 @@ case "${MOCK_SAVE:-valid}" in
   failure) exit 1 ;;
   empty) : > "$directory/tmux_resurrect_test.txt" ;;
   malformed) printf 'pane\tbroken\n' > "$directory/tmux_resurrect_test.txt" ;;
-  valid|corrupt-archive|invalid-tar)
-    printf 'pane\t%s\t0\t1\t:*\t0\ttitle\t:/tmp\t1\tbash\t:\n' "${MOCK_SESSION:-0}" > "$directory/tmux_resurrect_test.txt"
+  valid|empty-title|mixed-malformed|corrupt-archive|invalid-tar)
+    if [ "${MOCK_SAVE:-valid}" = empty-title ]; then
+      printf 'pane\t%s\t0\t1\t:*\t0\t:/tmp\t1\tbash\t12345\t:\n' "${MOCK_SESSION:-0}" > "$directory/tmux_resurrect_test.txt"
+    else
+      printf 'pane\t%s\t0\t1\t:*\t0\ttitle\t:/tmp\t1\tbash\t:\n' "${MOCK_SESSION:-0}" > "$directory/tmux_resurrect_test.txt"
+      if [ "${MOCK_SAVE:-valid}" = mixed-malformed ]; then
+        printf 'pane\tbroken\n' >> "$directory/tmux_resurrect_test.txt"
+      fi
+    fi
     printf 'window\t%s\t0\t:bash\t1\t:*\t80x24\t:\n' "${MOCK_SESSION:-0}" >> "$directory/tmux_resurrect_test.txt"
     mkdir -p "$directory/save/pane_contents"
     printf '%s\n' "${MOCK_CONTENTS:-contents}" > "$directory/save/pane_contents/pane-0:0.0"
@@ -127,11 +141,25 @@ assert_clean
 
 echo "Checking failed and empty saves preserve the last good snapshot"
 for mode in failure empty malformed corrupt-archive invalid-tar; do
+  : > "$MOCK_STATE/messages"
+  rm -f "$storage/.last-save-error"
   if MOCK_SAVE="$mode" bash "$guard" save; then
     echo "Expected $mode save to fail." >&2
     exit 1
   fi
   [ "$(readlink "$storage/last")" = "$pointer" ]
+  [ -s "$MOCK_STATE/messages" ]
+  [ -s "$storage/.last-save-error" ]
+  assert_clean
+done
+
+echo "Checking empty-title and partially malformed pane lines still save"
+for mode in empty-title mixed-malformed; do
+  MOCK_SAVE="$mode" bash "$guard" save
+  new_pointer="$(readlink "$storage/last")"
+  [ "$new_pointer" != "$pointer" ]
+  pointer="$new_pointer"
+  [ ! -e "$storage/.last-save-error" ]
   assert_clean
 done
 

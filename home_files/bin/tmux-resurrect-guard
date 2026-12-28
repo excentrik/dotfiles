@@ -47,13 +47,24 @@ trap 'exit 143' TERM
 valid_snapshot() {
   [ -f "$1" ] && awk -F '\t' '
     $1 == "pane" {
-      if (NF < 11 || $2 == "" || $3 !~ /^[0-9]+$/ ||
-          $6 !~ /^[0-9]+$/ || $8 !~ /^:/ ||
-          $9 !~ /^[01]$/ || $10 == "") bad = 1
-      panes++
+      if (NF >= 11 && $2 != "" && $3 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ && ( \
+            ($8 ~ /^:/ && $9 ~ /^[01]$/ && $10 != "") || \
+            ($7 ~ /^:/ && $8 ~ /^[01]$/ && $9 != "") \
+          )) {
+        good++
+      }
     }
-    END { exit !(panes > 0 && !bad) }
+    END { exit !(good > 0) }
   ' "$1"
+}
+
+report_save_error() {
+  local message="$1"
+  echo "$message" >&2
+  if [ -n "$storage" ] && [ -d "$storage" ]; then
+    printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$message" > "$storage/.last-save-error" 2>/dev/null || true
+  fi
+  tmux display-message "$message" 2>/dev/null || true
 }
 
 valid_archive() {
@@ -107,16 +118,16 @@ save_snapshot() {
   stage="$(mktemp -d "$storage/.save-XXXXXXXX")"
   use_directory "$stage"
   if ! bash "$plugin/scripts/save.sh" "${1:-quiet}"; then
-    echo "tmux save failed; preserving the previous snapshot." >&2
+    report_save_error "tmux save failed; preserving the previous snapshot."
     return 1
   fi
   if ! valid_snapshot "$stage/last"; then
-    echo "tmux produced an empty or invalid snapshot; preserving the previous save." >&2
+    report_save_error "tmux produced an empty or invalid snapshot; preserving the previous save."
     return 1
   fi
   capture="$(tmux show-option -gqv @resurrect-capture-pane-contents)"
   if [ "$capture" = on ] && ! valid_archive "$stage/pane_contents.tar.gz"; then
-    echo "tmux pane-content archive is invalid; preserving the previous save." >&2
+    report_save_error "tmux pane-content archive is invalid; preserving the previous save."
     return 1
   fi
   if cmp -s "$stage/last" "$storage/last"; then
@@ -126,6 +137,7 @@ save_snapshot() {
     if [ -f "$stage/pane_contents.tar.gz" ]; then
       mv -f -- "$stage/pane_contents.tar.gz" "$directory/pane_contents.tar.gz"
     fi
+    rm -f -- "$storage/.last-save-error"
     return 0
   fi
   target="$(readlink "$stage/last")"
@@ -142,6 +154,7 @@ save_snapshot() {
   fi
   mv -f -- "$pointer" "$storage/last"
   pointer=""
+  rm -f -- "$storage/.last-save-error"
   tmux set-option -gq @resurrect-dir "$original_option"
   if [ -z "$original_option" ]; then
     tmux set-option -gu @resurrect-dir
