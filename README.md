@@ -144,6 +144,8 @@ The macOS host installs and selects **Xcode Command Line Tools only** via the `x
 
 The `tmux` role expects tmux >= 3.2 for the full configuration. tmux >= 3.3 is recommended for passthrough support used by OSC 52/OSC 8 and iTerm2 image protocol workflows; older versions skip guarded features.
 
+On Linux with a running systemd user manager (systemd >= 253), `run-isolated COMMAND [ARG...]` starts an opt-in application scope with `OOMPolicy=stop`, retaining its terminal, working directory, environment, and exit status. For example, `run-isolated copilot` keeps that application's OOM handling separate from WSL's `init.scope`; it does not impose a memory cap or prevent all system-wide memory exhaustion.
+
 You can run these installation commands safely multiple times, if you think that helps with better installation.
 
 `./install` updates submodules to the commits recorded by this repository by default. To intentionally update submodules from their upstream remotes before installing, set `DOTFILES_UPDATE_SUBMODULES=1`.

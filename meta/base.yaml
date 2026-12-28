@@ -14,6 +14,7 @@
     ~/.aliases/functions.sh: home_files/.aliases/functions.sh
     ~/.aliases/common.sh: home_files/.aliases/common.sh
     ~/.aliases/other.sh: home_files/.aliases/other.sh
+    ~/bin/run-isolated: home_files/bin/run-isolated
 #    ~/.dotfiles: ''
 
 - shell:
