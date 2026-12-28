@@ -465,6 +465,26 @@ extensions_detect_core_host() {
   esac
 }
 
+extensions_detect_effective_host() {
+  local detector_status
+
+  EXTENSION_EFFECTIVE_HOST=""
+  if extensions_detect_host; then
+    EXTENSION_EFFECTIVE_HOST="${EXTENSION_DETECTED_HOST}"
+    return 0
+  else
+    detector_status=$?
+  fi
+  case "${detector_status}" in
+    1)
+      EXTENSION_EFFECTIVE_HOST="$(extensions_detect_core_host)" || return 1
+      ;;
+    *)
+      return "${detector_status}"
+      ;;
+  esac
+}
+
 extensions_host_directive_exclusions() {
   if [ "$#" -ne 1 ]; then
     echo "error: extensions_host_directive_exclusions requires exactly one host family argument." >&2

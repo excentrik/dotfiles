@@ -7,6 +7,10 @@
     - nodejs
     - npm
 
+- defaults:
+    link:
+      create: true
+
 - link:
     ~/.aliases/claude.sh: home_files/.aliases/claude.sh
 

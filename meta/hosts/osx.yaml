@@ -9,7 +9,6 @@
 - tmux: ~
 - zsh: ~
 - direnv: ~
-- atuin: ~
 - osx: ~
 - submodules: ~
 - copilot: ~

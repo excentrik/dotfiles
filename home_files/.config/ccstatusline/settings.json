@@ -1,0 +1,54 @@
+{
+  "version": 3,
+  "lines": [
+    [
+      {
+        "id": "model",
+        "type": "model",
+        "color": "cyan"
+      },
+      {
+        "id": "context-length",
+        "type": "context-length",
+        "color": "brightBlack"
+      },
+      {
+        "id": "context-percentage-usable",
+        "type": "context-percentage-usable"
+      },
+      {
+        "id": "session-cost",
+        "type": "session-cost"
+      },
+      {
+        "id": "git-branch",
+        "type": "git-branch",
+        "color": "magenta"
+      },
+      {
+        "id": "git-changes",
+        "type": "git-changes",
+        "color": "yellow"
+      }
+    ]
+  ],
+  "flexMode": "full-until-compact",
+  "compactThreshold": 60,
+  "colorLevel": 2,
+  "defaultPadding": " ",
+  "inheritSeparatorColors": false,
+  "globalBold": false,
+  "powerline": {
+    "enabled": true,
+    "separators": [
+      "\ue0b0"
+    ],
+    "separatorInvertBackground": [
+      false
+    ],
+    "startCaps": [],
+    "endCaps": [],
+    "theme": "minimal",
+    "autoAlign": false
+  }
+}

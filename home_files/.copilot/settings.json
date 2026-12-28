@@ -1,6 +1,35 @@
 {
   "effortLevel": "high",
   "experimental": true,
+  "enabledPlugins": {
+    "document-skills@anthropic-agent-skills": true
+  },
+  "extraKnownMarketplaces": {
+    "anthropic-agent-skills": {
+      "source": {
+        "repo": "anthropics/skills",
+        "source": "github"
+      }
+    }
+  },
+  "disabledSkills": [
+    "brand-guidelines",
+    "claude-api",
+    "create-canvas",
+    "algorithmic-art",
+    "canvas-design",
+    "doc-coauthoring",
+    "frontend-design",
+    "internal-comms",
+    "mcp-builder",
+    "slack-gif-creator",
+    "theme-factory",
+    "web-artifacts-builder",
+    "webapp-testing",
+    "xlsx",
+    "docx",
+    "pptx"
+  ],
   "footer": {
     "showAgent": true,
     "showBranch": true,
@@ -13,5 +42,40 @@
     "showUsername": false
   },
   "includeCoAuthoredBy": false,
-  "model": "gpt-5.3-codex"
+  "model": "gpt-6-luna",
+  "contextTier": "default",
+  "subagents": {
+    "agents": {
+      "explore": {
+        "model": "gpt-6-luna",
+        "effortLevel": "xhigh",
+        "contextTier": "default"
+      },
+      "task": {
+        "model": "gpt-6-luna",
+        "effortLevel": "high",
+        "contextTier": "default"
+      },
+      "general-purpose": {
+        "model": "gpt-6-luna",
+        "effortLevel": "high",
+        "contextTier": "long_context"
+      },
+      "code-review": {
+        "model": "claude-opus-5.5",
+        "effortLevel": "high",
+        "contextTier": "default"
+      },
+      "research": {
+        "model": "gpt-6-sol",
+        "effortLevel": "high",
+        "contextTier": "long_context"
+      },
+      "rubber-duck": {
+        "model": "claude-opus-5.5",
+        "effortLevel": "high",
+        "contextTier": "default"
+      }
+    }
+  }
 }

@@ -36,6 +36,18 @@ warning: npm global prefix is not writable by the current user.
 HELP
 }
 
+print_bunx_help() {
+    cat >&2 <<'HELP'
+warning: 'bunx' not found. Claude is configured to use:
+
+  bunx -y ccstatusline@2.2.34
+
+Install Bun before using the shared Claude status line:
+  - macOS: ./install-role bun
+  - Linux/WSL: install Bun with the official installer or your package manager
+HELP
+}
+
 remove_retired_managed_link() {
     local link_path="$1"
     local retired_target="$2"
@@ -80,6 +92,11 @@ merge_claude_settings_defaults() {
     local source_path="$1"
     local target_path="$2"
 
+    if [ -L "${target_path}" ]; then
+        echo "Preserving user-managed symlink; skipping Claude settings defaults merge: ${target_path}"
+        return 0
+    fi
+
     if ! command -v python3 >/dev/null 2>&1; then
         echo "warning: python3 not found; skipping Claude settings defaults merge." >&2
         return 0
@@ -93,6 +110,9 @@ import sys
 import tempfile
 
 source_path, target_path = sys.argv[1], sys.argv[2]
+
+if os.path.islink(target_path):
+    raise SystemExit(0)
 
 with open(source_path, "r", encoding="utf-8") as source_file:
     source = json.load(source_file)
@@ -138,6 +158,7 @@ for key in (
     "effortLevel",
     "autoCompactEnabled",
     "useAutoModeDuringPlan",
+    "statusLine",
     "outputStyle",
 ):
     if key in source:
@@ -168,6 +189,10 @@ install_default_file \
 merge_claude_settings_defaults \
     "${BASE_DIR}/home_files/.claude/settings.json" \
     "$HOME/.claude/settings.json"
+install_default_file \
+    "${BASE_DIR}/home_files/.config/ccstatusline/settings.json" \
+    "$HOME/.config/ccstatusline/settings.json" \
+    "default ccstatusline config"
 install_default_file \
     "${BASE_DIR}/home_files/.claude/output-styles/direct_fable.md" \
     "$HOME/.claude/output-styles/direct_fable.md" \
@@ -202,4 +227,8 @@ if command -v claude >/dev/null 2>&1; then
     echo "Claude Code is in PATH: $(which claude)"
 else
     echo "warning: 'claude' not found in PATH after install. You may need to restart your shell." >&2
+fi
+
+if ! command -v bunx >/dev/null 2>&1; then
+    print_bunx_help
 fi

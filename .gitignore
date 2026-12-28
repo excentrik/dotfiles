@@ -1,6 +1,8 @@
 /.claude/
 /.copilot/
 /.cursor/
+__pycache__/
+*.pyc
 .future-work/
 TODO.md
 TODO.local.md

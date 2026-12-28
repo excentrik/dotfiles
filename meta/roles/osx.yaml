@@ -5,5 +5,9 @@
     stdin: true
     stderr: true
 
+- defaults:
+    link:
+      create: true
+
 - link:
     ~/.aliases/osx.sh: home_files/.aliases/osx.sh

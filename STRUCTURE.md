@@ -11,7 +11,7 @@ This document describes how the repo is organized and how to extend it. For inst
 | **meta/roles/** | One YAML per “package” (bash, vim, git, docker, tmux, editor, python, brew, etc.) |
 | **extensions/<id>/** | Optional self-contained extension roots with host profiles, roles, and helpers |
 | **home_files/** | Source of truth for files linked into `~` (e.g. `.bashrc`, `.aliases/*.sh`, `.vimrc`) |
-| **helpers/** | Setup scripts run by Dotbot when roles are installed |
+| **helpers/** | Setup scripts run by Dotbot when roles are installed, plus modular validation checks under `helpers/validation/` |
 | **system/** | OS-specific scripts (Homebrew list, OS X defaults) |
 | **dotbot**, **dotbot-brew**, **dotbot-apt/**, **dotbot-role-deps/** | Dotbot, the Homebrew plugin submodule, and local apt/role-dependency directive plugins |
 | **AGENTS.md** | Shared AI-assistant repository instructions |
@@ -126,7 +126,7 @@ To update submodules without running install scripts, use `git submodule update 
 
 Bash and zsh enable direnv with the shell-specific `direnv hook` when the `direnv` command is available. The `direnv` role installs that command for host profiles that include it, while the guarded hook keeps shells working on hosts where direnv is absent.
 
-Interactive Bash and zsh enable [Atuin](https://atuin.sh) when available, keeping the Up-arrow on native shell history. Bash loads a user-installed `~/.bash-preexec.sh` if present. Copilot-managed Bash shells skip both history hooks so Copilot can keep its command-detection trap. The `atuin` role (currently in the `osx` host) installs Atuin via Homebrew and links its shared config.
+Interactive Bash and zsh enable [Atuin](https://atuin.sh) when available, keeping the Up-arrow on native shell history. Bash loads a user-installed `~/.bash-preexec.sh` if present. Copilot-managed Bash shells skip both history hooks so Copilot can keep its command-detection trap. The optional `atuin` role (install via `./install osx atuin` or `./install-role atuin`) installs Atuin via Homebrew and links its shared config.
 
 Non-interactive Bash login shells and non-interactive zsh load the shared `~/.path` so repo-managed wrappers and user-local commands are available. The shared PATH setup excludes current-directory entries such as `.` and empty segments from non-interactive shells; interactive shells still prepend `.`.
 
@@ -146,7 +146,6 @@ Non-interactive Bash login shells and non-interactive zsh load the shared `~/.pa
 | `home_files/.aliases/ssh_tunnels.sh` | `meta/roles/docker_container.yaml` | Container SSH tunnel helpers |
 | `home_files/.aliases/osx.sh` | `meta/roles/osx.yaml` | macOS-specific aliases |
 | `home_files/.aliases/python_aliases.sh` | `meta/roles/python.yaml` | Python aliases |
-| `home_files/.aliases/window-layout.sh` | `meta/roles/window-layout.yaml` | yabai window-layout save/restore aliases |
 
 ### helpers/
 
@@ -164,12 +163,12 @@ initialization calls the host module's functions.
 | python_setup.sh | Python environment setup (role: python) |
 | brew_setup.sh | Homebrew initialization (role: brew, OSX) |
 | xcode_cli_setup.sh | Xcode Command Line Tools setup only; does not install full Xcode (role: xcode_cli, OSX). Headless/CI macOS hosts must preinstall CLT (e.g. via MDM or `xcode-select --install` in a setup step) before running `./install`; the helper deliberately skips its interactive GUI prompt when stdin is not a TTY or `DOTFILES_NO_INTERACTIVE` is set. |
-| copilot_setup.sh | Ensures Node.js 24+ (installs user-local Node 24 when needed), installs/updates GitHub Copilot CLI with npm, and installs the default Impeccable plugin |
+| copilot_setup.sh | Uses Volta or a user-local Node.js 24+ runtime, installs/updates GitHub Copilot CLI, links repository-managed skills and custom agents, checks `COPILOT_HOME`, and honors `DOTFILES_COPILOT_IMPECCABLE=0` to skip Impeccable setup |
 | hosts.sh | Generic host family, profile, detection, environment, and role collection helpers; source after `extensions.sh` |
 | ohmyzsh_setup.sh | Copies `~/.oh-my-zsh` from the checked-out Oh My Zsh submodule when safe (role: ohmyzsh) |
 | node_setup.sh | Node environment setup (if used by a role) |
 | osx_setup.sh | OS X–specific setup (if used by a role) |
-| validate.sh | Non-mutating validation checks for scripts, extensions, role links, and Dotbot dry-runs; `--extensions` selects extension-only checks |
+| validate.sh | Sources focused modules under `helpers/validation/`; `--extensions` selects extension-only checks, while `--core-only` skips repository extension validators but retains portable synthetic extension checks |
 | role_dependencies.sh | Shared role dependency expansion and graph validation used by `install`, `install-role`, and validation |
 
 ### system/
@@ -188,32 +187,8 @@ banners emitted by `~/.bashrc`, `~/.zshrc`, and the shared aliases. Opt in
 per-machine via `./install <host> hush` rather than adding it to a host
 profile, so the choice is explicit per environment.
 
-The core `window-layout` role is also absent from core host profiles. Core-only
-checkouts can opt in explicitly with `./install osx window-layout`.
-
-## Window layout role
-
-The core `window-layout` role links the yabai restore helper, its aliases, and
-`.yabairc`. It is selected only by an explicit extra-role argument. The helper
-requires a running `yabai`, `swift`, `python3`, `osascript`, and `md5`, plus
-Xcode Command Line Tools for the Swift Cocoa/CoreGraphics query. It stores
-layouts, backups, a bounded debug log, and manual-restore lock state under
-`~/.window-layouts`. Scheduled PID state, publication-lock state, and rotated
-worker stdout/stderr logs are stored under
-`${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/window-layout`, whose
-directory and files are private and reject symlinks. Display events use runtime
-PID state and a publication lock for debouncing; incomplete publication state
-fails closed during its grace period, while stale abandoned lock and reclaim
-state is recovered automatically. A scheduled restore never interrupts a
-manual restore holding `.restore.lock`; it retries until its bounded deadline
-and exits without restoring when that lock remains owned by another live
-process.
-
-Saved layout files use display UUIDs first and CoreGraphics display bounds for
-coordinate matching. Chrome window IDs are only reused while the saved Chrome
-process identity is still current. Set
-`WINDOW_LAYOUT_CHROME_TITLE_SUFFIXES` to a `|`-separated list when local Chrome
-title suffixes need normalization beyond the generic ` - google chrome` default.
+The optional `atuin` role is not enabled by any host profile. Opt in with
+`./install osx atuin` or `./install-role atuin`.
 
 ## Git configuration
 
@@ -227,7 +202,7 @@ This conditional `~/.gitconfig` preservation is intentionally implemented in `he
 
 ## Claude configuration
 
-The `claude` role copies shared Claude Code defaults from `home_files/.claude/settings.json` into `~/.claude/settings.json` only when the local file is missing or still points at the old repo-managed symlink. After installation the file is local and can be edited per host.
+The `claude` role copies shared Claude Code defaults from `home_files/.claude/settings.json` into `~/.claude/settings.json` only when the local file is missing or still points at the old repo-managed symlink. `helpers/claude_setup.sh` merges missing safe defaults such as `permissions.deny`, `env`, and `statusLine` into `~/.claude/settings.json` while preserving user customizations. It also installs the default `~/.config/ccstatusline/settings.json` used by `bunx -y ccstatusline@2.2.34`.
 
 Do not commit Claude credentials, project/session history, generated skills, plugin caches, telemetry, paste cache, local settings, or other generated state from `~/.claude` or `~/.claude.json`.
 
@@ -237,11 +212,14 @@ The `copilot` role copies shared GitHub Copilot CLI defaults from `home_files/.c
 
 The `copilot` role also copies `home_files/.copilot/copilot-instructions.md` into `~/.copilot/copilot-instructions.md` only when the local file is missing or still points at the old repo-managed symlink. Existing local instruction files are preserved.
 
-The `copilot` role links the five repository-managed skills from `home_files/.copilot/skills/` into `~/.copilot/skills/`: `evidence-research`, `grill-with-docs`, `handoff`, `tdd`, and `teach`. Copilot discovers per-skill directory symlinks, so pulling dotfiles updates the managed skills immediately while unrelated personal skills remain separate. The helper migrates exact copies from the previous installation behavior and refuses ambiguous same-name directories or symlinks.
+The `copilot` role links the six repository-managed skills from `home_files/.copilot/skills/` into `~/.copilot/skills/`: `evidence-research`, `grill-with-docs`, `handoff`, `personal-review`, `tdd`, and `teach`. Copilot discovers per-skill directory symlinks, so pulling dotfiles updates the managed skills immediately while unrelated personal skills remain separate. The helper migrates exact copies from the previous installation behavior and refuses ambiguous same-name directories or symlinks.
+
+The role also links the repository-managed `code-implementer` custom agent from
+`home_files/.copilot/agents/` into `~/.copilot/agents/`.
 
 The `copilot` role also installs the Impeccable plugin from `pbakaus/impeccable` when it is not already installed. The plugin remains managed by Copilot under `~/.copilot/installed-plugins`; run `copilot plugin update impeccable` to update it, and repeat dotfiles installs do not overwrite an existing plugin version.
 
-`helpers/copilot_setup.sh` ensures a Node.js 24 runtime for Copilot. If the current `node` is older than 24 (or missing), it installs the latest `v24.x` Node build to `~/.local/node-v24`, symlinks `node`/`npm`/`npx`/`corepack` into `~/.local/bin`, and then installs/updates `@github/copilot`.
+`helpers/copilot_setup.sh` supports Volta and otherwise ensures a user-local Node.js 24+ runtime for Copilot. It checks `COPILOT_HOME` and honors `DOTFILES_COPILOT_IMPECCABLE=0` to skip Impeccable plugin setup.
 
 The `copilot` role enables experimental mode by default with `"experimental": true` in `~/.copilot/settings.json`. `helpers/copilot_setup.sh` adds that setting to existing local settings only when the key is missing, so an explicit local `"experimental": false` is preserved. The `copilot` role also links `home_files/bin/copilot` into `~/bin/copilot`, which is earlier on PATH than `~/.local/bin`; that wrapper preserves `--no-experimental` for one command and maps `DOTFILES_COPILOT_EXPERIMENTAL=0` to `--no-experimental`.
 
