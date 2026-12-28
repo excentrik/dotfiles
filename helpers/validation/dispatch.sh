@@ -281,6 +281,7 @@ validation_run_full_suite() {
   check_copilot_setup_installs_default_plugin
   check_copilot_wrapper_supports_experimental_opt_out
   check_tmux_setup_repairs_broken_tpm_link
+  bash helpers/test_tmux_resurrect.sh
   check_mosh_tmux_session
   check_claude_setup_merges_safe_defaults
   while IFS= read -r config; do

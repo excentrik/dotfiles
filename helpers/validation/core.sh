@@ -107,6 +107,8 @@ check_bash_syntax() {
     helpers/*.sh
     helpers/validation/*.sh
     home_files/bin/copilot
+    home_files/bin/tmux-plugins
+    home_files/bin/tmux-resurrect-guard
     home_files/bin/mosh-tmux-session
     home_files/.bash_profile
     home_files/.bashrc

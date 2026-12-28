@@ -76,14 +76,27 @@ resurrect_dir="$HOME/.tmux/plugins/tmux-resurrect"
 continuum_dir="$HOME/.tmux/plugins/tmux-continuum"
 tmux_plugin_manager_path="$HOME/.tmux/plugins"
 
+activate_tmux_guards() {
+  if [ -f "$HOME/.config/systemd/user/tmux.service.d/resurrect.conf" ] &&
+     command -v systemctl >/dev/null 2>&1 &&
+     systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user daemon-reload
+  fi
+  if [ -x "$HOME/bin/tmux-plugins" ] && tmux has-session 2>/dev/null; then
+    bash "$HOME/bin/tmux-plugins"
+  fi
+}
+
 if [ ! -x "$tpm_install" ]; then
   echo "TPM install script not found at $tpm_install; skipping tmux plugin install." >&2
   exit 0
 fi
 
 if [ -d "$resurrect_dir" ] && [ -d "$continuum_dir" ]; then
+  activate_tmux_guards
   exit 0
 fi
 
 tmux start-server \; set-environment -g TMUX_PLUGIN_MANAGER_PATH "$tmux_plugin_manager_path"
 "$tpm_install"
+activate_tmux_guards

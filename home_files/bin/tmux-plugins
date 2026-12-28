@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+restore="$(tmux show-option -gqv @continuum-restore)"
+restore="${restore:-off}"
+trap 'tmux set-option -gq @continuum-restore "$restore" 2>/dev/null || true' EXIT
+
+# Do not let continuum invoke unguarded restore while TPM is loading plugins.
+tmux set-option -gq @continuum-restore off
+bash "$HOME/.tmux/plugins/tpm/tpm"
+tmux set-option -gq @resurrect-save-script-path "$HOME/bin/tmux-resurrect-save"
+tmux set-option -gq @resurrect-restore-script-path "$HOME/bin/tmux-resurrect-restore"
+
+save_keys="$(tmux show-option -gqv @resurrect-save)"
+restore_keys="$(tmux show-option -gqv @resurrect-restore)"
+for key in ${save_keys:-C-s}; do
+  tmux bind-key "$key" run-shell "\"$HOME/bin/tmux-resurrect-guard\" save"
+done
+for key in ${restore_keys:-C-r}; do
+  tmux bind-key "$key" run-shell "\"$HOME/bin/tmux-resurrect-guard\" restore"
+done
+
+tmux set-option -gq @continuum-restore "$restore"
+trap - EXIT
+started="$(tmux display-message -p '#{start_time}')"
+delay="$(tmux show-option -gqv @continuum-restore-max-delay)"
+delay="${delay:-10}"
+if [ "$restore" = on ] && [ "$started" -gt "$(($(date +%s) - delay))" ] &&
+   [ -f "$HOME/.tmux/plugins/tmux-continuum/scripts/continuum_restore.sh" ]; then
+  # The guard deduplicates this against continuum's background startup attempt.
+  bash "$HOME/.tmux/plugins/tmux-continuum/scripts/continuum_restore.sh"
+fi
