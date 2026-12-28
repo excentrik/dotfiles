@@ -4,17 +4,21 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pty
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -100,8 +104,8 @@ try:
         save(handle, state)
         print(json.dumps({"performed_by": request["client_id"]}))
     elif method == "session.create":
-        assert set(request) == {"label", "idempotency_key", "initial_windows"}
-        assert request["label"] and request["idempotency_key"]
+        assert set(request) == {"label", "initial_windows"}
+        assert request["label"]
         window, = request["initial_windows"]
         assert set(window) == {"layout", "window_label"}
         assert set(window["layout"]) == {"block"}
@@ -113,6 +117,15 @@ try:
         assert Path(cwd).is_absolute()
         if os.environ.get("FAKE_REX_CREATE_MODE") == "timeout":
             save(handle, state)
+            raise SystemExit(124)
+        if os.environ.get("FAKE_REX_CREATE_MODE") == "block":
+            import time
+            save(handle, state)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            marker = os.environ.get("FAKE_REX_BLOCK_READY")
+            if marker:
+                Path(marker).write_text("ready", encoding="utf-8")
+            time.sleep(30)
             raise SystemExit(124)
         serial = state.get("next_id", 1)
         session_id = "session:00000000-0000-0000-0000-%012d" % serial
@@ -484,9 +497,7 @@ class RexProjectPickerTests(unittest.TestCase):
         record, = state["records"]
         # Simulate the filesystem reusing an inode without depending on the allocator.
         checkout = (root / "main").stat()
-        record["identity"].update(
-            checkout_dev=checkout.st_dev, checkout_ino=checkout.st_ino,
-        )
+        record["identity"].update(checkout_ino=checkout.st_ino)
         encoded = json.dumps(record["identity"], sort_keys=True, separators=(",", ":")).encode()
         record["identity_key"] = hashlib.sha256(encoded).hexdigest()
         registry.write_text(json.dumps(state))
@@ -494,6 +505,41 @@ class RexProjectPickerTests(unittest.TestCase):
         status, output = run_picker_pty(self.fixture, keys=b"main\r")
         self.assertEqual(status, 0, output.decode(errors="replace"))
         self.assertEqual(len(self.fixture.requests("session.create")), 2)
+
+    def test_device_number_change_reuses_recorded_session(self) -> None:
+        status, output = run_picker_pty(self.fixture)
+        self.assertEqual(status, 0, output.decode(errors="replace"))
+        registry = self.fixture.picker_state / "registry.json"
+        record, = json.loads(registry.read_text(encoding="utf-8"))["records"]
+        for key in ("checkout_dev", "git_dir_dev", "git_common_dev"):
+            self.assertNotIn(key, record["identity"])
+
+        loader = importlib.machinery.SourceFileLoader("rex_project_under_test", str(PICKER))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[loader.name] = module
+        try:
+            loader.exec_module(module)
+            real_stat = os.stat
+
+            def shifted_dev_stat(*args, **kwargs):
+                st = real_stat(*args, **kwargs)
+                fields = list(st)
+                fields[2] = st.st_dev + 100
+                return os.stat_result(fields)
+
+            with mock.patch.dict(os.environ, self.fixture.env(), clear=True):
+                with mock.patch.object(module.os, "stat", side_effect=shifted_dev_stat):
+                    _, projects = module.discover_projects()
+                    alpha = next(p for p in projects if p.path == self.fixture.project_root / "alpha")
+                    self.assertEqual(alpha.identity_key, record["identity_key"])
+                    context = module.get_context(str(self.fixture.fake_rex))
+                    prepared = module.prepare_session(alpha, context, str(self.fixture.fake_rex))
+            self.assertEqual(prepared.session_id, record["session_id"])
+            self.assertEqual(len(self.fixture.requests("session.create")), 1)
+        finally:
+            sys.modules.pop(loader.name, None)
 
     def test_unregistered_matching_label_is_not_adopted(self) -> None:
         listing = run_picker(self.fixture, "--list")
@@ -661,7 +707,7 @@ class RexProjectPickerTests(unittest.TestCase):
         data = json.loads(registry.read_text())
         record, = data["records"]
         registry.unlink()
-        transaction = dict(record, version=data["version"], idempotency_key="test-transaction")
+        transaction = dict(record, version=data["version"])
         pending.touch(mode=0o600)
         pending.write_text(json.dumps(dict(transaction, layout_verified=False)))
         status, output = run_picker_pty(self.fixture)
@@ -674,6 +720,65 @@ class RexProjectPickerTests(unittest.TestCase):
         self.assertEqual(json.loads(registry.read_text()), data)
         self.assertFalse(pending.exists())
         self.assertEqual(len(self.fixture.requests("session.create")), 1)
+
+    def test_interrupt_during_session_creation_reports_pending_and_exits_130(self) -> None:
+        ready_marker = self.fixture.directory / "create-ready"
+        master, slave = pty.openpty()
+        process = subprocess.Popen(
+            [str(PICKER)],
+            cwd=ROOT,
+            env=self.fixture.env(
+                FAKE_REX_CREATE_MODE="block",
+                FAKE_REX_BLOCK_READY=str(ready_marker),
+            ),
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            close_fds=True,
+            start_new_session=True,
+        )
+        os.close(slave)
+        output = bytearray()
+        sent_enter = False
+        sent_sigint = False
+        deadline = time.monotonic() + 8
+        try:
+            while process.poll() is None and time.monotonic() < deadline:
+                readable, _, _ = select.select([master], [], [], 0.05)
+                if readable:
+                    try:
+                        output.extend(os.read(master, 8192))
+                    except OSError:
+                        break
+                if not sent_enter and b"Enter select" in output:
+                    os.write(master, b"\r")
+                    sent_enter = True
+                if sent_enter and not sent_sigint and ready_marker.exists():
+                    os.kill(process.pid, signal.SIGINT)
+                    sent_sigint = True
+            try:
+                process.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise AssertionError("rex-project did not exit after SIGINT")
+            while True:
+                readable, _, _ = select.select([master], [], [], 0)
+                if not readable:
+                    break
+                try:
+                    output.extend(os.read(master, 8192))
+                except OSError:
+                    break
+        finally:
+            os.close(master)
+
+        text = output.decode(errors="replace")
+        self.assertTrue(sent_sigint, text)
+        self.assertEqual(process.returncode, 130, text)
+        self.assertIn("interrupted", text)
+        self.assertIn("pending.json", text)
+        self.assertTrue((self.fixture.picker_state / "pending.json").exists())
 
     def test_failed_focus_does_not_try_another_client(self) -> None:
         status, output = run_picker_pty(self.fixture)

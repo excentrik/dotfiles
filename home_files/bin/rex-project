@@ -36,8 +36,8 @@ class ProjectError(Exception):
 class Project:
     path: Path
     git_dir: Path
-    checkout_stat: tuple[int, int]
-    git_stat: tuple[int, int]
+    checkout_ino: int
+    git_dir_ino: int
     identity: dict[str, Any]
     identity_key: str
     label: str
@@ -167,15 +167,14 @@ def _project_from_path(path: Path, root: Path) -> Project | None:
         checkout_stat = os.stat(resolved)
         git_stat = os.stat(git_dir)
         common_stat = os.stat(common_dir)
+        # Omit st_dev: WSL2 VHD attachment order and remounts can change device
+        # numbers across boots while checkout paths and inodes stay stable.
         identity = {
             "path": str(resolved),
             "git_dir": str(git_dir),
             "git_common_dir": str(common_dir),
-            "checkout_dev": checkout_stat.st_dev,
             "checkout_ino": checkout_stat.st_ino,
-            "git_dir_dev": git_stat.st_dev,
             "git_dir_ino": git_stat.st_ino,
-            "git_common_dev": common_stat.st_dev,
             "git_common_ino": common_stat.st_ino,
         }
         key = _identity_key(identity)
@@ -186,8 +185,8 @@ def _project_from_path(path: Path, root: Path) -> Project | None:
         return Project(
             path=resolved,
             git_dir=git_dir,
-            checkout_stat=(checkout_stat.st_dev, checkout_stat.st_ino),
-            git_stat=(git_stat.st_dev, git_stat.st_ino),
+            checkout_ino=checkout_stat.st_ino,
+            git_dir_ino=git_stat.st_ino,
             identity=identity,
             identity_key=key,
             label=label,
@@ -636,12 +635,10 @@ def _validate_pending(data: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict) or data.get("version") != VERSION:
         raise ProjectError("Rex project pending transaction is invalid")
-    for key in ("transaction_id", "idempotency_key", "identity_key", "identity", "scope", "label"):
+    for key in ("transaction_id", "identity_key", "identity", "scope", "label"):
         if key not in data:
             raise ProjectError("Rex project pending transaction is invalid")
     if not isinstance(data["transaction_id"], str) or not data["transaction_id"]:
-        raise ProjectError("Rex project pending transaction is invalid")
-    if not isinstance(data["idempotency_key"], str) or not data["idempotency_key"]:
         raise ProjectError("Rex project pending transaction is invalid")
     if not isinstance(data["identity_key"], str) or not re.fullmatch(
         r"[0-9a-f]{64}", data["identity_key"]
@@ -658,8 +655,6 @@ def _validate_pending(data: Any) -> dict[str, Any] | None:
         or _contains_control(data["label"])
         or len(data["transaction_id"].encode()) > 128
         or _contains_control(data["transaction_id"])
-        or len(data["idempotency_key"].encode()) > 128
-        or _contains_control(data["idempotency_key"])
     ):
         raise ProjectError("Rex project pending transaction is invalid")
     scope = data["scope"]
@@ -745,11 +740,12 @@ def _create_session(
 ) -> str:
     _creator_supports_cwd(rex)
     transaction_id = uuid.uuid4().hex
-    idempotency_key = f"rex-project:{transaction_id}"
+    # Do not pass or persist idempotency_key: Rex only deduplicates keys for a
+    # short server window, not across arbitrary retry delays or restarts, so
+    # unresolved pending transactions fail closed instead of auto-retrying.
     pending = {
         "version": VERSION,
         "transaction_id": transaction_id,
-        "idempotency_key": idempotency_key,
         "identity_key": project.identity_key,
         "identity": project.identity,
         "scope": scope,
@@ -760,7 +756,6 @@ def _create_session(
         response = rex.call(
             "session.create",
             {
-                "idempotency_key": idempotency_key,
                 "label": label,
                 "initial_windows": [
                     {
@@ -820,8 +815,8 @@ def _same_checkout_location(identity: dict[str, Any], project: Project) -> bool:
         return True
     # Either inode alone can be recycled or shared with a different checkout.
     return (
-        (identity.get("checkout_dev"), identity.get("checkout_ino")) == project.checkout_stat
-        and (identity.get("git_dir_dev"), identity.get("git_dir_ino")) == project.git_stat
+        identity.get("checkout_ino") == project.checkout_ino
+        and identity.get("git_dir_ino") == project.git_dir_ino
     )
 
 
@@ -1052,6 +1047,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    selected: Project | None = None
     try:
         root, projects = discover_projects()
         if args.list:
@@ -1087,7 +1083,17 @@ def main(argv: list[str] | None = None) -> int:
             print("Select the prepared session manually in Windows Rex")
         return 0
     except KeyboardInterrupt:
-        return 0
+        if selected is None:
+            return 0
+        try:
+            pending_hint = _display_path(_state_path([selected]) / "pending.json")
+        except ProjectError:
+            pending_hint = "pending.json"
+        print(
+            f"rex-project: interrupted; check Rex and {pending_hint}",
+            file=sys.stderr,
+        )
+        return 130
     except ProjectError as error:
         print(f"rex-project: {error}", file=sys.stderr)
         return 2

@@ -94,7 +94,10 @@ identity records under `${XDG_STATE_HOME:-$HOME/.local/state}/rex-projects` out 
 Git. The picker refuses an ambiguous session label instead of adopting it.
 
 If creation is interrupted, the picker can still reuse other verified live
-sessions, but it will not create another while `pending.json` is unresolved.
+sessions, but it will not automatically retry or create another while
+`pending.json` is unresolved (Rex's `idempotency_key` only deduplicates for a
+short window rather than across arbitrary delays or restarts, so automatic
+replay could create a duplicate session).
 With no picker running, check the recorded session ID or project label in Rex.
 Only after you confirm that the pending session was never created or is no
 longer live, move `pending.json` out of the state directory and retry. If the
