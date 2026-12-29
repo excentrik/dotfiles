@@ -46,9 +46,25 @@ def _validate_config_home(config_home: Path) -> None:
             raise ValueError("Copilot's MCP config directory has unsafe ownership or mode")
 
 
+def _probe_copilot(copilot_path: str) -> bool:
+    probe = subprocess.run(
+        [copilot_path, "--version"],
+        cwd="/tmp",
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=20,
+    )
+    if probe.returncode == 127:
+        return False
+    if probe.returncode != 0:
+        raise ValueError("Copilot CLI failed its availability check; check its installation")
+    return True
+
+
 def configure():
     copilot = shutil.which("copilot")
-    if copilot is None:
+    if copilot is None or not _probe_copilot(os.path.abspath(copilot)):
         print("Skipping Superlogical MCP: install Copilot CLI and rerun the rex role.", file=sys.stderr)
         return 0
 

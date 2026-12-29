@@ -265,7 +265,9 @@ from pathlib import Path
 path = Path(os.environ["COPILOT_HOME"]) / "mcp-config.json"
 config = json.loads(path.read_text())
 entries = config["mcpServers"]
-if sys.argv[1:] == ["mcp", "get", "superlogical", "--json"]:
+if sys.argv[1:] == ["--version"]:
+    print("GitHub Copilot CLI stub")
+elif sys.argv[1:] == ["mcp", "get", "superlogical", "--json"]:
     if "superlogical" not in entries:
         sys.exit(1)
     source = os.environ.get("STUB_MCP_SOURCE", "user")
@@ -287,6 +289,21 @@ config.write_text(json.dumps(data))
 config.chmod(0o600)
 env = dict(os.environ, HOME=str(home), COPILOT_HOME=str(config_home), PATH=str(home))
 command = [sys.executable, "helpers/rex_mcp_setup.py"]
+wrapper_bin = home / "bin"
+wrapper_bin.mkdir(mode=0o700)
+wrapper_link = wrapper_bin / "copilot"
+wrapper_link.symlink_to(Path("home_files/bin/copilot").resolve())
+wrapper_env = dict(
+    env,
+    PATH=f"{wrapper_bin}:/usr/bin:/bin",
+    VOLTA_HOME=str(home / "no-volta"),
+)
+before = config.read_bytes()
+wrapper_result = subprocess.run(
+    command, env=wrapper_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True
+)
+assert "Skipping Superlogical MCP" in wrapper_result.stderr, wrapper_result.stderr
+assert config.read_bytes() == before
 subprocess.run(command, env=env, check=True)
 data["mcpServers"]["superlogical"] = {
     "type": "http", "url": "https://www.superlogical.com/rex/community-mcp",

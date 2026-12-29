@@ -272,7 +272,11 @@ class RexFixture:
 
     def env(self, **extra: str) -> dict[str, str]:
         path = os.environ.get("PATH", "")
-        environment = os.environ.copy()
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("REX_") and not key.startswith("FAKE_REX_")
+        }
         environment.update({
             "HOME": str(self.home),
             "REX_PROJECT_ROOT": str(self.project_root),
