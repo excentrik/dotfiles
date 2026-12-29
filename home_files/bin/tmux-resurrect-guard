@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+umask 077
+
+case "$(basename "$0")" in
+  tmux-resurrect-save) action=save ;;
+  tmux-resurrect-restore) action=restore-auto ;;
+  *) action="${1:-}"; shift || true ;;
+esac
+
+plugin="$HOME/.tmux/plugins/tmux-resurrect"
+lock_dir="$HOME/.tmux/.dotfiles-resurrect.lock"
+storage=""
+stage=""
+pointer=""
+locked=0
+overridden=0
+original_option=""
+
+restore_option() {
+  [ "$overridden" = 1 ] || return 0
+  if [ -n "$original_option" ]; then
+    tmux set-option -gq @resurrect-dir "$original_option" || return 1
+  else
+    tmux set-option -gu @resurrect-dir || return 1
+  fi
+  overridden=0
+}
+
+cleanup() {
+  restore_option 2>/dev/null || true
+  [ -z "$pointer" ] || rm -f -- "$pointer"
+  pointer=""
+  case "$stage" in "$storage"/.save-*) rm -rf -- "$stage" ;; esac
+  stage=""
+  if [ "$locked" = 1 ] && [ "$(cat "$lock_dir/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -rf -- "$lock_dir"
+    locked=0
+  fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+acquire_lock() {
+  local tries=150 owner=""
+  mkdir -p -- "$(dirname "$lock_dir")" || return 1
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    owner="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+      rm -rf -- "$lock_dir"
+      continue
+    fi
+    tries=$((tries - 1))
+    [ "$tries" -gt 0 ] || return 1
+    sleep 0.1
+  done
+  printf '%s\n' "$$" > "$lock_dir/pid"
+  locked=1
+}
+
+normalize_snapshot() {
+  local tmp="${1}.norm"
+  # Repair pane lines shifted left when tmux-resurrect collapses an empty title.
+  awk -F '\t' -v OFS='\t' '
+    $1 == "pane" && NF >= 11 && $2 != "" && $3 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ &&
+        $7 ~ /^:/ && $8 ~ /^[01]$/ && $9 != "" && $10 ~ /^[0-9]+$/ {
+      cmd = $11
+      for (i = 12; i <= NF; i++) cmd = cmd OFS $i
+      print $1, $2, $3, $4, $5, $6, "-", $7, $8, $9, cmd
+      next
+    }
+    { print }
+  ' "$1" > "$tmp" && mv -f -- "$tmp" "$1"
+}
+
+valid_snapshot() {
+  [ -f "$1" ] && awk -F '\t' '
+    $1 == "pane" {
+      if (NF < 11 || $2 == "" || $3 !~ /^[0-9]+$/ || $6 !~ /^[0-9]+$/ ||
+          $7 == "" || $8 !~ /^:/ || $9 !~ /^[01]$/ || $10 == "") bad = 1
+      panes++
+    }
+    END { exit !(panes > 0 && !bad) }
+  ' "$1"
+}
+
+fail_save() {
+  echo "$1" >&2
+  if [ -n "$storage" ] && [ -d "$storage" ]; then
+    printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" > "$storage/.last-save-error" 2>/dev/null || true
+  fi
+  tmux display-message "$1" 2>/dev/null || true
+  return 1
+}
+
+valid_archive() {
+  local entries
+  gzip -t "$1" 2>/dev/null || return 1
+  entries="$(tar -tzf "$1" 2>/dev/null)" || return 1
+  grep -Eq '^(\./)?pane_contents/?$' <<< "$entries"
+}
+
+prepare() {
+  acquire_lock || return 1
+  original_option="$(tmux show-option -gqv @resurrect-dir)" || return 1
+  [ -f "$plugin/scripts/variables.sh" ] && [ -f "$plugin/scripts/helpers.sh" ] || return 1
+  # Reuse the plugin's path expansion and default-directory rules.
+  storage="$(
+    CURRENT_DIR="$plugin/scripts"
+    source "$plugin/scripts/variables.sh" || exit 1
+    source "$plugin/scripts/helpers.sh" || exit 1
+    resurrect_dir
+  )" || return 1
+  [ -n "$storage" ] || return 1
+  mkdir -p -- "$storage" || return 1
+  storage="$(cd "$storage" && pwd -P)" || return 1
+}
+
+use_directory() {
+  overridden=1
+  tmux set-option -gq @resurrect-dir "$1"
+}
+
+prune_generations() {
+  local entry last_target count=0 days
+  days="$(tmux show-option -gqv @resurrect-delete-backup-after)"
+  days="${days:-30}"
+  case "$days" in ""|*[!0-9]*) return ;; esac
+  last_target="$(readlink "$storage/last" || true)"
+  while IFS= read -r entry; do
+    case "${entry##*/}" in
+      .snapshot-*) [ -d "$entry" ] || continue ;;
+      tmux_resurrect_*.txt) [ -f "$entry" ] && [ ! -L "$entry" ] && [ "${entry##*/}" != "$last_target" ] || continue ;;
+      *) continue ;;
+    esac
+    count=$((count + 1))
+    [ "$count" -gt 5 ] || continue
+    [ "$entry" != "$generation" ] || continue
+    if [ -n "$(find "$entry" -prune -mtime "+$days" -print)" ]; then
+      rm -rf -- "$entry"
+    fi
+  done < <(
+    printf '%s\n' "$storage"/.snapshot-* | LC_ALL=C sort -r
+    printf '%s\n' "$storage"/tmux_resurrect_*.txt | LC_ALL=C sort -r
+  )
+}
+
+save_snapshot() {
+  local layout target directory capture timestamp
+  # A normal server exit must not replace the last good save or fail ExecStop.
+  tmux has-session 2>/dev/null || return 0
+  [ -f "$plugin/scripts/save.sh" ] || { fail_save "tmux save script missing; preserving the previous snapshot."; return 1; }
+  stage="$(mktemp -d "$storage/.save-XXXXXXXX")" && [ -d "$stage" ] || { fail_save "tmux save staging failed; preserving the previous snapshot."; return 1; }
+  use_directory "$stage" || { fail_save "tmux failed to set staging @resurrect-dir."; return 1; }
+  bash "$plugin/scripts/save.sh" ${1:+"$1"} || { fail_save "tmux save failed; preserving the previous snapshot."; return 1; }
+  target="$(readlink "$stage/last" 2>/dev/null)" && layout="${target##*/}" && [ -n "$layout" ] && [ -f "$stage/$layout" ] ||
+    { fail_save "tmux produced an empty or invalid snapshot; preserving the previous save."; return 1; }
+  normalize_snapshot "$stage/$layout" && valid_snapshot "$stage/$layout" ||
+    { fail_save "tmux produced an empty or invalid snapshot; preserving the previous save."; return 1; }
+  capture="$(tmux show-option -gqv @resurrect-capture-pane-contents)" || { fail_save "tmux failed to read capture option."; return 1; }
+  if [ "$capture" = on ] && ! valid_archive "$stage/pane_contents.tar.gz"; then
+    fail_save "tmux pane-content archive is invalid; preserving the previous save."; return 1
+  fi
+  if cmp -s "$stage/$layout" "$storage/last"; then
+    directory="$storage"
+    target="$(readlink "$storage/last" || true)"
+    case "$target" in .snapshot-*/*) directory="$storage/${target%/*}" ;; esac
+    if [ -f "$stage/pane_contents.tar.gz" ]; then
+      mv -f -- "$stage/pane_contents.tar.gz" "$directory/pane_contents.tar.gz" ||
+        { fail_save "tmux failed to refresh pane contents."; return 1; }
+    fi
+    rm -f -- "$storage/.last-save-error"
+    restore_option || { fail_save "tmux failed to restore @resurrect-dir."; return 1; }
+    return 0
+  fi
+  timestamp="$(date +%Y%m%dT%H%M%S)" || { fail_save "tmux failed to timestamp snapshot."; return 1; }
+  generation="$storage/.snapshot-$timestamp-${stage##*.save-}"
+  mv -- "$stage" "$generation" || { fail_save "tmux failed to stage snapshot generation."; return 1; }
+  stage=""
+  # Keep the layout and pane-content archive together; publish only their pointer.
+  pointer="$storage/.last-$$"
+  ln -s "${generation##*/}/$layout" "$pointer" || { fail_save "tmux failed to link snapshot pointer."; return 1; }
+  if [ -f "$storage/last" ] && [ ! -L "$storage/last" ]; then
+    cp -p -- "$storage/last" "$storage/tmux_resurrect_previous-$$.txt" || { fail_save "tmux failed to back up legacy last file."; return 1; }
+  fi
+  mv -f -- "$pointer" "$storage/last" || { fail_save "tmux failed to publish snapshot pointer."; return 1; }
+  pointer=""
+  rm -f -- "$storage/.last-save-error"
+  restore_option || { fail_save "tmux failed to restore @resurrect-dir."; return 1; }
+  prune_generations
+}
+
+restore_snapshot() {
+  local target directory started marker
+  if [ "$action" = restore-auto ]; then
+    started="$(tmux display-message -p '#{start_time}')"
+    marker="$(tmux show-option -gqv @dotfiles-resurrect-auto-restored)"
+    [ "$marker" != "$started" ] || return 0
+    tmux set-option -gq @dotfiles-resurrect-auto-restored "$started"
+  fi
+  if ! valid_snapshot "$storage/last"; then
+    echo "Skipping tmux restore: no valid saved panes; keeping the current session." >&2
+    return 0
+  fi
+  target="$(readlink "$storage/last" || true)"
+  case "$target" in .snapshot-*/*) use_directory "$storage/${target%/*}" ;; esac
+  bash "$plugin/scripts/restore.sh"
+}
+
+case "$action" in
+  save|stop|restore|restore-auto) ;;
+  *) echo "Usage: tmux-resurrect-guard {save|restore|stop}" >&2; exit 2 ;;
+esac
+
+if ! tmux has-session 2>/dev/null; then
+  case "$action" in save|stop) exit 0 ;; *) exit 1 ;; esac
+fi
+
+case "$action" in
+  save) prepare; save_snapshot "${1:-}" ;;
+  restore|restore-auto) prepare; restore_snapshot ;;
+  stop)
+    result=0
+    if prepare; then
+      save_snapshot quiet || result=$?
+    else
+      result=$?
+      fail_save "tmux save preparation failed; preserving the previous snapshot." || true
+    fi
+    cleanup
+    if tmux has-session 2>/dev/null; then
+      tmux kill-server || result=$?
+    fi
+    exit "$result"
+    ;;
+esac

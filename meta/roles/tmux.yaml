@@ -12,6 +12,11 @@
     ~/.tmux.conf: home_files/.tmux.conf
     ~/bin/mosh-tmux-session: home_files/bin/mosh-tmux-session
     ~/bin/tmux-session: home_files/bin/tmux-session
+    ~/bin/tmux-plugins: home_files/bin/tmux-plugins
+    ~/bin/tmux-resurrect-guard: home_files/bin/tmux-resurrect-guard
+    ~/bin/tmux-resurrect-save: home_files/bin/tmux-resurrect-guard
+    ~/bin/tmux-resurrect-restore: home_files/bin/tmux-resurrect-guard
+    ~/.config/systemd/user/tmux.service.d/resurrect.conf: home_files/.config/systemd/user/tmux.service.d/resurrect.conf
 
 - shell:
     -

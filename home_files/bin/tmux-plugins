@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+lock_dir="$HOME/.tmux/.dotfiles-plugins.lock"
+locked=0
+restore=""
+
+cleanup() {
+  if [ -n "$restore" ]; then
+    tmux set-option -gq @continuum-restore "$restore" 2>/dev/null || true
+  fi
+  if [ "$locked" = 1 ] && [ "$(cat "$lock_dir/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -rf -- "$lock_dir"
+    locked=0
+  fi
+}
+
+acquire_lock() {
+  local tries=150 owner=""
+  mkdir -p -- "$(dirname "$lock_dir")" || return 1
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    owner="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+      rm -rf -- "$lock_dir"
+      continue
+    fi
+    tries=$((tries - 1))
+    [ "$tries" -gt 0 ] || return 1
+    sleep 0.1
+  done
+  printf '%s\n' "$$" > "$lock_dir/pid"
+  locked=1
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+acquire_lock
+restore="$(tmux show-option -gqv @continuum-restore)"
+restore="${restore:-off}"
+
+# Do not let continuum invoke unguarded restore while TPM is loading plugins.
+tmux set-option -gq @continuum-restore off
+bash "$HOME/.tmux/plugins/tpm/tpm"
+tmux set-option -gq @resurrect-save-script-path "$HOME/bin/tmux-resurrect-save"
+tmux set-option -gq @resurrect-restore-script-path "$HOME/bin/tmux-resurrect-restore"
+
+save_keys="$(tmux show-option -gqv @resurrect-save)"
+restore_keys="$(tmux show-option -gqv @resurrect-restore)"
+for key in ${save_keys:-C-s}; do
+  tmux bind-key "$key" run-shell "\"$HOME/bin/tmux-resurrect-guard\" save"
+done
+for key in ${restore_keys:-C-r}; do
+  tmux bind-key "$key" run-shell "\"$HOME/bin/tmux-resurrect-guard\" restore"
+done
+
+tmux set-option -gq @continuum-restore "$restore"
+restore_mode="$restore"
+restore=""
+cleanup
+started="$(tmux display-message -p '#{start_time}')"
+delay="$(tmux show-option -gqv @continuum-restore-max-delay)"
+delay="${delay:-10}"
+if [ "$restore_mode" = on ] && [ "$started" -gt "$(($(date +%s) - delay))" ] &&
+   [ -f "$HOME/.tmux/plugins/tmux-continuum/scripts/continuum_restore.sh" ]; then
+  # The guard deduplicates this against continuum's background startup attempt.
+  bash "$HOME/.tmux/plugins/tmux-continuum/scripts/continuum_restore.sh"
+fi
