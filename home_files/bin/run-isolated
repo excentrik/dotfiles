@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+if [ "$#" -eq 0 ]; then
+  echo "Usage: run-isolated COMMAND [ARG...]" >&2
+  exit 2
+fi
+if ! command -v systemd-run >/dev/null 2>&1 ||
+   ! systemctl --user show-environment >/dev/null 2>&1; then
+  echo "run-isolated requires a running systemd user manager." >&2
+  exit 1
+fi
+
+# Scope mode retains the terminal, environment, working directory and exit status.
+exec systemd-run --user --scope --quiet --collect --property=OOMPolicy=stop -- "$@"
