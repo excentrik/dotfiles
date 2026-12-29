@@ -1441,6 +1441,8 @@ copilot_windows_check_profile_resolution() {
   local env_profile
   local cmd_profile
   local symlink_profile
+  local symlink_parent_root
+  local symlink_parent_target
   local output
   local bad_profile
 
@@ -1524,7 +1526,11 @@ SH
 
   symlink_profile="${env_profile}.link"
   ln -s "${env_profile}" "${symlink_profile}"
-  for bad_profile in "" "/" "//" "${env_profile}/missing" "${symlink_profile}" "${env_profile}/../bad" "relative\\path"; do
+  symlink_parent_root="$(validation_workspace copilot-windows-symlink-parent)"
+  symlink_parent_target="$(validation_workspace copilot-windows-symlink-target)"
+  mkdir -p "${symlink_parent_target}/nested-profile"
+  ln -s "${symlink_parent_target}" "${symlink_parent_root}/parent-link"
+  for bad_profile in "" "/" "//" "${env_profile}/missing" "${symlink_profile}" "${symlink_parent_root}/parent-link/nested-profile" "${env_profile}/../bad" "relative\\path"; do
     if output="$(
       env -u USERPROFILE \
         DOTFILES_COPILOT_WINDOWS_PROFILE="${bad_profile}" \
@@ -1541,6 +1547,11 @@ SH
       return 1
     fi
   done
+  if [ -e "${symlink_parent_target}/nested-profile/.copilot" ]; then
+    echo "Expected symlinked profile parent rejection not to create .copilot in target." >&2
+    rm -f "${symlink_profile}"
+    return 1
+  fi
   rm -f "${symlink_profile}"
 }
 
@@ -1727,12 +1738,52 @@ SH
   fi
 }
 
+copilot_windows_check_cache_cleanup_failure() {
+  local tmp_bin
+  local windows_profile
+  local output
+
+  tmp_bin="$(validation_workspace copilot-windows-cache-fail-bin)"
+  windows_profile="$(validation_workspace copilot-windows-cache-fail-profile)"
+
+  cat > "${tmp_bin}/find" <<'SH'
+#!/usr/bin/env bash
+exit 1
+SH
+  chmod +x "${tmp_bin}/find"
+
+  if output="$(
+    env -u USERPROFILE \
+      DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+      PATH="${tmp_bin}:${PATH}" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected cache-removal failure during staging to fail closed." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${output}" | grep -Fq "error: unable to clean staged cache files"; then
+    echo "Expected cache-cleanup failure diagnostic; got: ${output}" >&2
+    return 1
+  fi
+  if [ -e "${windows_profile}/.copilot/skills/evidence-research" ] ||
+    [ -e "${windows_profile}/.copilot/.dotfiles-managed-skills" ]; then
+    echo "Expected staging cache-cleanup failure to stop before swapping targets." >&2
+    return 1
+  fi
+  if find "${windows_profile}/.copilot" -mindepth 1 -maxdepth 1 \
+    -name '.dotfiles-skill-sync.*' -print -quit | grep -q .; then
+    echo "Expected failed staging run to clean up its staging workspace." >&2
+    return 1
+  fi
+}
+
 check_copilot_windows_skills_sync() {
   status "Checking WSL copilot_windows skills mirror"
   copilot_windows_check_host_scoping || return 1
   copilot_windows_check_sync_upgrade_and_orphans || return 1
   copilot_windows_check_profile_resolution || return 1
   copilot_windows_check_refusals || return 1
+  copilot_windows_check_cache_cleanup_failure || return 1
   copilot_windows_check_rollback_on_swap_failure || return 1
 }
 

@@ -38,6 +38,32 @@ is_rooted_windows_path() {
     esac
 }
 
+has_symlink_component() {
+    local path="$1"
+    local current=""
+    local rest="${path#/}"
+    local segment
+
+    while [ -n "${rest}" ]; do
+        case "${rest}" in
+            */*)
+                segment="${rest%%/*}"
+                rest="${rest#*/}"
+                ;;
+            *)
+                segment="${rest}"
+                rest=""
+                ;;
+        esac
+        [ -n "${segment}" ] || continue
+        current="${current}/${segment}"
+        if [ -L "${current}" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 validate_windows_skill_name() {
     local name="$1"
 
@@ -145,8 +171,8 @@ windows_user_profile_dir() {
             ;;
     esac
 
-    if [ -L "${resolved_profile}" ]; then
-        echo "error: refusing to use a symlinked Windows user profile: ${resolved_profile}" >&2
+    if has_symlink_component "${resolved_profile}"; then
+        echo "error: refusing to use a Windows user profile with a symlinked path component: ${resolved_profile}" >&2
         return 1
     fi
 
@@ -293,18 +319,24 @@ stage_copilot_skills() {
             echo "error: unable to copy managed Copilot skill for Windows: ${skill}" >&2
             return 1
         fi
-        find "${staging_dir}" \
-            \( -type d \( -name '__pycache__' -o -name '.pytest_cache' \) -o -type f -name '*.pyc' \) \
-            -exec rm -rf -- {} +
+        if ! find "${staging_dir}" -depth \
+            \( \( -type d \( -name '__pycache__' -o -name '.pytest_cache' \) \) -o \( -type f -name '*.pyc' \) \) \
+            -exec rm -rf -- {} +; then
+            echo "error: unable to clean staged cache files for Windows Copilot skill: ${skill}" >&2
+            return 1
+        fi
     done
 
     manifest_staging="${sync_workspace}/managed-skills"
-    {
+    if ! {
         printf '%s\n' "${MANAGED_MANIFEST_HEADER}"
         for skill in "${COPILOT_SKILLS[@]+"${COPILOT_SKILLS[@]}"}"; do
             printf '%s\n' "${skill}"
         done
-    } > "${manifest_staging}"
+    } > "${manifest_staging}"; then
+        echo "error: unable to stage Copilot managed-skills manifest." >&2
+        return 1
+    fi
 }
 
 cleanup_sync_workspace() {
@@ -427,7 +459,7 @@ main() {
     preflight_windows_skills_sync \
         "${windows_copilot_dir}" \
         "${WINDOWS_SKILLS_DIR}" \
-        "${managed_manifest}" || return 1
+        "${managed_manifest}"
 
     mkdir -p "${WINDOWS_SKILLS_DIR}"
     SYNC_WORKSPACE="$(mktemp -d "${windows_copilot_dir}/.dotfiles-skill-sync.XXXXXX")" || {
@@ -436,11 +468,11 @@ main() {
     }
     trap cleanup_sync_workspace EXIT
 
-    stage_copilot_skills "${SYNC_WORKSPACE}" || return 1
+    stage_copilot_skills "${SYNC_WORKSPACE}"
     apply_staged_windows_skills \
         "${WINDOWS_SKILLS_DIR}" \
         "${managed_manifest}" \
-        "${SYNC_WORKSPACE}" || return 1
+        "${SYNC_WORKSPACE}"
 }
 
 main "$@"
