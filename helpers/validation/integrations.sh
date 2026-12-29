@@ -1401,7 +1401,7 @@ copilot_windows_check_sync_upgrade_and_orphans() {
   fi
   if find "${windows_profile}/.copilot" -mindepth 1 -maxdepth 1 \
     -name '.dotfiles-skill-sync.*' -print -quit | grep -q .; then
-    echo "Expected successful Windows skill sync to remove its staging workspace." >&2
+    echo "Expected successful Windows skill sync to remove its staging workspace and lock." >&2
     return 1
   fi
 
@@ -1777,12 +1777,60 @@ SH
   fi
 }
 
+copilot_windows_check_exclusive_lock() {
+  local windows_profile
+  local external_dir
+  local output
+
+  windows_profile="$(validation_workspace copilot-windows-lock-held)"
+  mkdir -p "${windows_profile}/.copilot/.dotfiles-skill-sync.lock"
+  if output="$(
+    env -u USERPROFILE \
+      DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected active per-profile lock to block concurrent Windows skill sync." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${output}" | grep -Fq "another Windows Copilot skill sync is already in progress"; then
+    echo "Expected active lock diagnostic; got: ${output}" >&2
+    return 1
+  fi
+  if [ ! -d "${windows_profile}/.copilot/.dotfiles-skill-sync.lock" ] ||
+    [ -e "${windows_profile}/.copilot/skills" ]; then
+    echo "Expected blocked sync to preserve existing lock and avoid mutating skills." >&2
+    return 1
+  fi
+
+  windows_profile="$(validation_workspace copilot-windows-lock-symlink)"
+  external_dir="$(validation_workspace copilot-windows-lock-external)"
+  mkdir -p "${windows_profile}/.copilot"
+  ln -s "${external_dir}" "${windows_profile}/.copilot/.dotfiles-skill-sync.lock"
+  if output="$(
+    env -u USERPROFILE \
+      DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected symlinked per-profile lock path to be refused." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${output}" | grep -Fq "refusing to use a symlinked Windows Copilot sync lock"; then
+    echo "Expected symlinked lock diagnostic; got: ${output}" >&2
+    return 1
+  fi
+  if [ ! -L "${windows_profile}/.copilot/.dotfiles-skill-sync.lock" ]; then
+    echo "Expected symlinked lock path to remain untouched." >&2
+    return 1
+  fi
+}
+
 check_copilot_windows_skills_sync() {
   status "Checking WSL copilot_windows skills mirror"
   copilot_windows_check_host_scoping || return 1
   copilot_windows_check_sync_upgrade_and_orphans || return 1
   copilot_windows_check_profile_resolution || return 1
   copilot_windows_check_refusals || return 1
+  copilot_windows_check_exclusive_lock || return 1
   copilot_windows_check_cache_cleanup_failure || return 1
   copilot_windows_check_rollback_on_swap_failure || return 1
 }

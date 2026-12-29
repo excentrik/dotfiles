@@ -10,6 +10,8 @@ ORPHAN_SKILLS=()
 INSTALLED_NEW_SKILLS=()
 REPLACED_OR_REMOVED_SKILLS=()
 SYNC_WORKSPACE=""
+SYNC_LOCK_DIR=""
+LOCK_ACQUIRED=0
 WINDOWS_SKILLS_DIR=""
 SYNC_COMPLETED=0
 
@@ -339,48 +341,79 @@ stage_copilot_skills() {
     fi
 }
 
+acquire_sync_lock() {
+    local lock_dir="$1"
+
+    if [ -L "${lock_dir}" ]; then
+        echo "error: refusing to use a symlinked Windows Copilot sync lock: ${lock_dir}" >&2
+        return 1
+    fi
+    if [ -e "${lock_dir}" ] && [ ! -d "${lock_dir}" ]; then
+        echo "error: refusing to use an unrelated Windows Copilot sync lock path: ${lock_dir}" >&2
+        return 1
+    fi
+    if ! mkdir "${lock_dir}" 2>/dev/null; then
+        if [ -L "${lock_dir}" ]; then
+            echo "error: refusing to use a symlinked Windows Copilot sync lock: ${lock_dir}" >&2
+        elif [ -d "${lock_dir}" ]; then
+            echo "error: another Windows Copilot skill sync is already in progress (lock: ${lock_dir}); remove it only if no sync is running." >&2
+        else
+            echo "error: unable to acquire Windows Copilot skill sync lock: ${lock_dir}" >&2
+        fi
+        return 1
+    fi
+
+    SYNC_LOCK_DIR="${lock_dir}"
+    LOCK_ACQUIRED=1
+}
+
 cleanup_sync_workspace() {
     local skill
     local target_dir
     local backup_dir
     local restore_failed=0
 
-    [ -n "${SYNC_WORKSPACE}" ] || return 0
-
-    if [ "${SYNC_COMPLETED}" -ne 1 ]; then
-        for skill in "${INSTALLED_NEW_SKILLS[@]+"${INSTALLED_NEW_SKILLS[@]}"}"; do
-            target_dir="${WINDOWS_SKILLS_DIR}/${skill}"
-            if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
-                if ! rm -rf -- "${target_dir}"; then
-                    echo "warning: unable to roll back newly installed Windows Copilot skill: ${target_dir}" >&2
-                fi
-            fi
-        done
-
-        for skill in "${REPLACED_OR_REMOVED_SKILLS[@]+"${REPLACED_OR_REMOVED_SKILLS[@]}"}"; do
-            target_dir="${WINDOWS_SKILLS_DIR}/${skill}"
-            backup_dir="${SYNC_WORKSPACE}/${skill}.backup"
-            if [ -d "${backup_dir}" ]; then
+    if [ -n "${SYNC_WORKSPACE}" ]; then
+        if [ "${SYNC_COMPLETED}" -ne 1 ]; then
+            for skill in "${INSTALLED_NEW_SKILLS[@]+"${INSTALLED_NEW_SKILLS[@]}"}"; do
+                target_dir="${WINDOWS_SKILLS_DIR}/${skill}"
                 if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
-                    if ! mv -- "${target_dir}" "${SYNC_WORKSPACE}/${skill}.aborted"; then
-                        echo "warning: unable to move aside partial Windows Copilot skill ${skill}; backup retained at ${backup_dir}" >&2
-                        restore_failed=1
-                        continue
+                    if ! rm -rf -- "${target_dir}"; then
+                        echo "warning: unable to roll back newly installed Windows Copilot skill: ${target_dir}" >&2
                     fi
                 fi
-                if ! mv -- "${backup_dir}" "${target_dir}"; then
-                    echo "warning: unable to restore previous Windows Copilot skill: ${skill}; backup retained at ${backup_dir}" >&2
-                    restore_failed=1
-                fi
-            fi
-        done
+            done
 
-        if [ "${restore_failed}" -eq 1 ]; then
-            return 0
+            for skill in "${REPLACED_OR_REMOVED_SKILLS[@]+"${REPLACED_OR_REMOVED_SKILLS[@]}"}"; do
+                target_dir="${WINDOWS_SKILLS_DIR}/${skill}"
+                backup_dir="${SYNC_WORKSPACE}/${skill}.backup"
+                if [ -d "${backup_dir}" ]; then
+                    if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
+                        if ! mv -- "${target_dir}" "${SYNC_WORKSPACE}/${skill}.aborted"; then
+                            echo "warning: unable to move aside partial Windows Copilot skill ${skill}; backup retained at ${backup_dir}" >&2
+                            restore_failed=1
+                            continue
+                        fi
+                    fi
+                    if ! mv -- "${backup_dir}" "${target_dir}"; then
+                        echo "warning: unable to restore previous Windows Copilot skill: ${skill}; backup retained at ${backup_dir}" >&2
+                        restore_failed=1
+                    fi
+                fi
+            done
+        fi
+
+        if [ "${restore_failed}" -ne 1 ]; then
+            rm -rf -- "${SYNC_WORKSPACE}"
         fi
     fi
 
-    rm -rf -- "${SYNC_WORKSPACE}"
+    if [ "${LOCK_ACQUIRED}" -eq 1 ] && [ -n "${SYNC_LOCK_DIR}" ]; then
+        if ! rmdir -- "${SYNC_LOCK_DIR}" 2>/dev/null; then
+            echo "warning: unable to release Windows Copilot skill sync lock: ${SYNC_LOCK_DIR}" >&2
+        fi
+        LOCK_ACQUIRED=0
+    fi
 }
 
 apply_staged_windows_skills() {
@@ -404,11 +437,19 @@ apply_staged_windows_skills() {
                 return 1
             fi
             REPLACED_OR_REMOVED_SKILLS+=("${skill}")
+            if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
+                echo "error: Windows Copilot skill target reappeared during swap: ${target_dir}" >&2
+                return 1
+            fi
             if ! mv -- "${staging_dir}" "${target_dir}"; then
                 echo "error: unable to install managed Windows Copilot skill: ${skill}" >&2
                 return 1
             fi
         else
+            if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
+                echo "error: Windows Copilot skill target appeared before install: ${target_dir}" >&2
+                return 1
+            fi
             if ! mv -- "${staging_dir}" "${target_dir}"; then
                 echo "error: unable to install managed Windows Copilot skill: ${skill}" >&2
                 return 1
@@ -443,6 +484,7 @@ main() {
     local windows_profile
     local windows_copilot_dir
     local managed_manifest
+    local lock_dir
 
     if ! windows_profile="$(windows_user_profile_dir)"; then
         if [ -n "${DOTFILES_COPILOT_WINDOWS_PROFILE+x}" ]; then
@@ -455,6 +497,19 @@ main() {
     windows_copilot_dir="${windows_profile}/.copilot"
     WINDOWS_SKILLS_DIR="${windows_copilot_dir}/skills"
     managed_manifest="${windows_copilot_dir}/.dotfiles-managed-skills"
+    lock_dir="${windows_copilot_dir}/.dotfiles-skill-sync.lock"
+
+    if [ -L "${windows_copilot_dir}" ] ||
+        { [ -e "${windows_copilot_dir}" ] && [ ! -d "${windows_copilot_dir}" ]; }; then
+        echo "error: refusing to use an unrelated Windows Copilot path: ${windows_copilot_dir}" >&2
+        return 1
+    fi
+
+    mkdir -p "${windows_copilot_dir}"
+    acquire_sync_lock "${lock_dir}"
+    trap cleanup_sync_workspace EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     preflight_windows_skills_sync \
         "${windows_copilot_dir}" \
@@ -466,7 +521,6 @@ main() {
         echo "error: unable to prepare Windows Copilot skill synchronization." >&2
         return 1
     }
-    trap cleanup_sync_workspace EXIT
 
     stage_copilot_skills "${SYNC_WORKSPACE}"
     apply_staged_windows_skills \
