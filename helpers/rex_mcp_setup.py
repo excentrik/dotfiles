@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,21 +15,63 @@ NAME = "superlogical"
 URL = "https://www.superlogical.com/rex/community-mcp"
 
 
+def _validate_config_home(config_home: Path) -> None:
+    uid = os.getuid()
+    if config_home.is_symlink():
+        raise ValueError("refusing a symlink Copilot MCP config directory")
+    current = Path(config_home.anchor)
+    for component in (None, *config_home.parent.parts[1:]):
+        if component is not None:
+            current /= component
+        if not os.path.lexists(current):
+            break
+        info = os.lstat(current)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Copilot's MCP config parent directory is unsafe")
+        if info.st_uid not in (0, uid):
+            raise ValueError("Copilot's MCP config parent directory has unsafe ownership")
+        if (info.st_mode & 0o022) and not (info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)):
+            raise ValueError("Copilot's MCP config parent directory is writable by others")
+    if os.path.lexists(config_home):
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(config_home, flags)
+        except OSError as error:
+            raise ValueError("Copilot's MCP config path is not a private directory") from error
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or (info.st_mode & 0o022):
+            raise ValueError("Copilot's MCP config directory has unsafe ownership or mode")
+
+
 def configure():
     copilot = shutil.which("copilot")
     if copilot is None:
         print("Skipping Superlogical MCP: install Copilot CLI and rerun the rex role.", file=sys.stderr)
         return 0
 
-    config_home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot").resolve()
+    raw_home = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot").expanduser()
+    config_home = Path(os.path.abspath(raw_home))
+    _validate_config_home(config_home)
+    resolved_home = config_home.resolve()
     config = config_home / "mcp-config.json"
     if any(
         directory.name == ".git" or (directory / ".git").exists()
-        for directory in (config_home, *config_home.parents)
+        for directory in (resolved_home, *resolved_home.parents)
     ):
         raise ValueError("Copilot's MCP config directory must be outside Git")
-    if config.is_symlink() or (config.exists() and (not config.is_file() or config.stat().st_nlink != 1)):
-        raise ValueError("refusing a symlink, hardlink, or non-regular Copilot MCP config")
+    if os.path.lexists(config):
+        info = os.lstat(config)
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or (info.st_mode & 0o022)
+        ):
+            raise ValueError("refusing a symlink, hardlink, or unsafe Copilot MCP config")
 
     # Use a scratch cwd so a workspace MCP server cannot shadow the user entry.
     with tempfile.TemporaryDirectory(prefix="rex-mcp-", dir="/tmp") as directory:

@@ -27,6 +27,8 @@ LAUNCH_SESSION = "session:00000000-0000-0000-0000-000000000001"
 WINDOWS_CLIENT = "client:00000000-0000-0000-0000-00000000000a"
 
 
+# Emulates Rex CLI v1.0.1 (api_revision 31) control API schemas verified against
+# `rex --autostart=false whoami --json` and `rex --autostart=false api call help.all -`.
 FAKE_REX = r"""#!/usr/bin/env python3
 import fcntl
 import json
@@ -136,6 +138,7 @@ try:
             "initial_windows": [{
                 "window_id": "window:00000000-0000-0000-0000-%012d" % serial,
                 "block_ids": ["block:00000000-0000-0000-0000-%012d" % serial],
+                "revision": 1,
             }],
             "windows": [{
                 "id": "window:00000000-0000-0000-0000-%012d" % serial,
@@ -157,6 +160,9 @@ try:
         assert request == {}
         if os.environ.get("FAKE_REX_LIST_MODE") == "malformed":
             print("{}")
+            raise SystemExit(0)
+        if os.environ.get("FAKE_REX_LIST_MODE") == "oversized":
+            print('{"sessions":[],"pad":"' + ("x" * (1024 * 1024 + 64)) + '"}')
             raise SystemExit(0)
         print(json.dumps({
             "sessions": [
@@ -207,9 +213,12 @@ finally:
 
 
 def git(*args: str, cwd: Path) -> str:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
     result = subprocess.run(
         ["git", *args],
         cwd=cwd,
+        env=env,
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -384,17 +393,19 @@ class RexProjectPickerTests(unittest.TestCase):
     def test_list_filters_to_immediate_verified_checkouts(self) -> None:
         result = run_picker(self.fixture, "--list")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("alpha", result.stdout)
-        self.assertIn("linked-worktree", result.stdout)
-        self.assertIn("space name", result.stdout)
-        self.assertNotIn("alias-alpha", result.stdout)
-        self.assertNotIn("escape", result.stdout)
-        self.assertNotIn("bare.git", result.stdout)
-        self.assertNotIn("not-a-repo", result.stdout)
-        self.assertNotIn("nested", result.stdout)
+        rows = [line.split("\t", 1) for line in result.stdout.splitlines()]
+        self.assertTrue(all(len(row) == 2 for row in rows), rows)
+        paths = [path for _, path in rows]
+        expected_paths = sorted([
+            str(self.fixture.project_root / "alpha"),
+            str(self.fixture.project_root / "linked-worktree"),
+            str(self.fixture.project_root / "main"),
+            str(self.fixture.project_root / "space name 😀;$(not-a-command) session.create"),
+        ])
+        self.assertEqual(sorted(paths), expected_paths)
 
     def test_search_and_arrow_selection_are_deterministic(self) -> None:
-        status, output = run_picker_pty(self.fixture, keys=b"space\r")
+        status, output = run_picker_pty(self.fixture, keys=b"SpAcE\r")
         self.assertEqual(status, 0, output.decode(errors="replace"))
         creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
         request = json.loads(creates[0]["stdin"])
@@ -670,6 +681,22 @@ class RexProjectPickerTests(unittest.TestCase):
                 status, output = run_picker_pty(self.fixture, XDG_STATE_HOME=str(base))
                 self.assertNotEqual(status, 0, output.decode(errors="replace"))
                 self.assertFalse(base.exists())
+        self.assertEqual(self.fixture.state_json()["sessions"], [])
+
+    def test_writable_state_ancestor_is_rejected(self) -> None:
+        shared_parent = self.fixture.home / "shared-state"
+        shared_parent.mkdir(mode=0o770)
+        os.chmod(shared_parent, 0o770)
+        status, output = run_picker_pty(self.fixture, XDG_STATE_HOME=str(shared_parent))
+        self.assertNotEqual(status, 0, output.decode(errors="replace"))
+        self.assertIn(b"writable", output)
+        self.assertFalse((shared_parent / "rex-projects").exists())
+        self.assertEqual(self.fixture.state_json()["sessions"], [])
+
+    def test_oversized_rex_response_is_rejected(self) -> None:
+        status, output = run_picker_pty(self.fixture, FAKE_REX_LIST_MODE="oversized")
+        self.assertNotEqual(status, 0, output.decode(errors="replace"))
+        self.assertIn(b"oversized", output)
         self.assertEqual(self.fixture.state_json()["sessions"], [])
 
     def test_concurrent_first_selection_creates_one_session(self) -> None:

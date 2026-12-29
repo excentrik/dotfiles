@@ -75,11 +75,13 @@ endpoint in Copilot CLI:
 ```
 
 Keep `REX_PROJECT_ROOT` in the machine-local `~/.extra`; the repository does
-not choose a project directory. Use `rex-project --list` to inspect candidates.
-Run the interactive picker from a terminal on the Ubuntu Rex server. Type to
-filter immediate Git checkouts and linked worktrees, use the arrow keys to move,
-press Enter to select, or Esc to cancel. The first selection opens one shell
-at the checkout root; revisits keep the existing tabs and panes.
+not choose a project directory. Use `rex-project --list` from any shell to
+inspect candidates without Rex access. Run the interactive picker inside an
+existing terminal pane opened by Rex on the Ubuntu Rex server (plain SSH or WSL
+shells lack the Rex session/window/block context required for interactive
+selection). Type to filter immediate Git checkouts and linked worktrees, use the
+arrow keys to move, press Enter to select, or Esc to cancel. The first selection
+opens one shell at the checkout root; revisits keep the existing tabs and panes.
 
 The default is manual selection: the command prepares or reuses the recorded
 Rex session and reports its label and full ID for selection in Windows Rex. Automatic
@@ -88,7 +90,7 @@ manually. When more than one client is possible, pass an explicit full ID with
 `--client-id`.
 
 The picker uses the native Rex CLI (server API revision 31 or later), Python 3
-with curses, and Git. The role does not install Rex, start a server, change
+(3.8+) with curses, and Git (2.13+). The role does not install Rex, start a server, change
 Rex or Windows settings, or add itself to a host profile. Keep the private
 identity records under `${XDG_STATE_HOME:-$HOME/.local/state}/rex-projects` out of
 Git. The picker refuses an ambiguous session label instead of adopting it.
@@ -108,8 +110,8 @@ recovery rather than automatic reassociation. With no picker running, verify
 that the session ID in `registry.json` is no longer live, back up the registry
 outside Git, and remove only the stale checkout record before retrying.
 
-The role will not overwrite an existing regular `~/bin/rex-project`. Move a
-conflicting file aside before installing; managed symlinks may be relinked.
+The role will not overwrite or replace an existing regular file or symlink at
+`~/bin/rex-project`. Move a conflicting file or symlink aside before installing.
 
 MCP setup is skipped when Copilot CLI is missing. An existing `superlogical`
 entry is left unchanged; a conflicting endpoint must be resolved manually.

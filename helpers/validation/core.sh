@@ -268,7 +268,8 @@ entries = config["mcpServers"]
 if sys.argv[1:] == ["mcp", "get", "superlogical", "--json"]:
     if "superlogical" not in entries:
         sys.exit(1)
-    print(json.dumps({"superlogical": dict(entries["superlogical"], source="user")}))
+    source = os.environ.get("STUB_MCP_SOURCE", "user")
+    print(json.dumps({"superlogical": dict(entries["superlogical"], source=source)}))
 elif sys.argv[1:6] == ["mcp", "add", "--transport", "http", "superlogical"] and len(sys.argv) == 7:
     assert "superlogical" not in entries
     entries["superlogical"] = {"type": "http", "url": sys.argv[6]}
@@ -278,11 +279,12 @@ else:
 ''')
 stub.chmod(0o700)
 config_home = home / "config"
-config_home.mkdir()
+config_home.mkdir(mode=0o700)
 config = config_home / "mcp-config.json"
 unrelated = {"type": "http", "url": "https://example.invalid/mcp", "tools": ["sample"]}
 data = {"mcpServers": {"unrelated": unrelated}, "extra": True}
 config.write_text(json.dumps(data))
+config.chmod(0o600)
 env = dict(os.environ, HOME=str(home), COPILOT_HOME=str(config_home), PATH=str(home))
 command = [sys.executable, "helpers/rex_mcp_setup.py"]
 subprocess.run(command, env=env, check=True)
@@ -293,6 +295,15 @@ assert json.loads(config.read_text()) == data
 before = config.read_bytes()
 subprocess.run(command, env=env, check=True)
 assert config.read_bytes() == before
+non_user_env = dict(env, STUB_MCP_SOURCE="project")
+assert subprocess.run(command, env=non_user_env).returncode != 0
+assert config.read_bytes() == before
+config_home.chmod(0o777)
+try:
+    assert subprocess.run(command, env=env).returncode != 0
+    assert config.read_bytes() == before
+finally:
+    config_home.chmod(0o700)
 data["mcpServers"]["superlogical"]["url"] = "https://example.invalid/other"
 config.write_text(json.dumps(data))
 before = config.read_bytes()

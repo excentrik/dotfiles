@@ -12,11 +12,13 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from typing import Any
 from urllib.parse import urlparse
@@ -104,7 +106,6 @@ def _run_git(path: Path) -> list[str]:
                 "-C",
                 str(path),
                 "rev-parse",
-                "--path-format=absolute",
                 "--show-toplevel",
                 "--absolute-git-dir",
                 "--git-common-dir",
@@ -124,7 +125,8 @@ def _run_git(path: Path) -> list[str]:
         return []
     if result.returncode:
         return []
-    return result.stdout.removesuffix("\n").split("\n")
+    output = result.stdout[:-1] if result.stdout.endswith("\n") else result.stdout
+    return output.split("\n")
 
 
 def _display_name(path: Path) -> str:
@@ -159,7 +161,9 @@ def _project_from_path(path: Path, root: Path) -> Project | None:
             return None
         top_level = Path(os.path.realpath(lines[0]))
         git_dir = Path(os.path.realpath(lines[1]))
-        common_dir = Path(os.path.realpath(lines[2]))
+        common_raw = lines[2]
+        common_path = Path(common_raw) if os.path.isabs(common_raw) else resolved / common_raw
+        common_dir = Path(os.path.realpath(common_path))
         if top_level != resolved or not git_dir.is_absolute() or not common_dir.is_absolute():
             return None
         if lines[3] != "false" or lines[4] != "true":
@@ -366,18 +370,53 @@ def _state_is_in_git_worktree(path: Path) -> bool:
     return False
 
 
+def _validate_ancestor_directories(path: Path) -> None:
+    uid = os.getuid()
+    current = Path(path.anchor)
+    for component in (None, *path.parent.parts[1:]):
+        if component is not None:
+            current /= component
+        if not os.path.lexists(current):
+            break
+        info = os.lstat(current)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ProjectError("Rex project state has an unsafe parent directory")
+        if info.st_uid not in (0, uid):
+            raise ProjectError("Rex project state parent directory has unsafe ownership")
+        if (info.st_mode & 0o022) and not (info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)):
+            raise ProjectError("Rex project state parent directory is writable by others")
+
+
 def _check_private_directory(path: Path, create: bool) -> None:
     _reject_symlink_components(path)
+    _validate_ancestor_directories(path)
     if _state_is_in_git_worktree(path):
         raise ProjectError("Rex project state cannot be inside a Git worktree")
+    if create:
+        current = Path(path.anchor)
+        for component in path.parts[1:]:
+            current /= component
+            if not os.path.lexists(current):
+                try:
+                    os.mkdir(current, 0o700)
+                except FileExistsError:
+                    pass
+                else:
+                    os.chmod(current, 0o700)
     if os.path.lexists(path):
-        if path.is_symlink() or not path.is_dir():
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError as error:
+            raise ProjectError("Rex project state is not a private directory") from error
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if not stat.S_ISDIR(info.st_mode):
             raise ProjectError("Rex project state is not a private directory")
-        info = os.stat(path)
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ProjectError("Rex project state directory has unsafe ownership or mode")
-    elif create:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
 def _check_state_file(path: Path) -> None:
@@ -471,6 +510,76 @@ class StateLock:
             self.handle.close()
 
 
+def _run_bounded_rex(
+    command: list[str],
+    *,
+    env: dict[str, str],
+    input_text: str | None,
+    timeout: float,
+    max_bytes: int = MAX_JSON_BYTES,
+) -> tuple[int, str]:
+    process = subprocess.Popen(
+        command,
+        env=env,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    try:
+        if input_text is not None and process.stdin is not None:
+            try:
+                process.stdin.write(input_text.encode("utf-8"))
+            except BrokenPipeError:
+                pass
+            finally:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+        assert process.stdout is not None
+        stdout_fd = process.stdout.fileno()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            readable, _, _ = select.select([stdout_fd], [], [], remaining)
+            if not readable:
+                raise subprocess.TimeoutExpired(command, timeout)
+            chunk = os.read(stdout_fd, min(65536, max_bytes + 1 - len(output)))
+            if not chunk:
+                break
+            output.extend(chunk)
+            if len(output) > max_bytes:
+                raise ProjectError("Rex returned an oversized response")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, timeout)
+        returncode = process.wait(timeout=remaining)
+    except BaseException:
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        raise
+    finally:
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+    try:
+        text = output.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ProjectError("Rex returned invalid UTF-8 data") from error
+    return returncode, text
+
+
 class Rex:
     def __init__(self, executable: str, context: RexContext):
         self.executable = executable
@@ -496,22 +605,18 @@ class Rex:
             "-",
         ]
         try:
-            result = subprocess.run(
+            returncode, stdout = _run_bounded_rex(
                 command,
                 env=environment,
-                input=payload,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
+                input_text=payload,
                 timeout=REX_TIMEOUT + 2,
-                check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise ProjectError(f"Rex {method} did not complete") from error
-        if result.returncode:
+        if returncode:
             raise ProjectError(f"Rex rejected {method}")
         try:
-            response = json.loads(result.stdout)
+            response = json.loads(stdout)
         except (ValueError, TypeError) as error:
             raise ProjectError(f"Rex returned invalid data for {method}") from error
         if not isinstance(response, dict):
@@ -523,22 +628,18 @@ def get_context(executable: str) -> RexContext:
     environment = os.environ.copy()
     command = [executable, "--autostart=false", "whoami", "--json"]
     try:
-        result = subprocess.run(
+        returncode, stdout = _run_bounded_rex(
             command,
             env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
+            input_text=None,
             timeout=REX_TIMEOUT + 2,
-            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ProjectError("cannot inspect the local Rex context") from error
-    if result.returncode:
+    if returncode:
         raise ProjectError("cannot inspect the local Rex context")
     try:
-        response = json.loads(result.stdout)
+        response = json.loads(stdout)
     except (ValueError, TypeError) as error:
         raise ProjectError("Rex returned invalid identity data") from error
     if not isinstance(response, dict):

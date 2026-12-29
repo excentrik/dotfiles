@@ -1,7 +1,7 @@
 - defaults:
     link:
       create: true
-      relink: true
+      relink: false
       force: false
       backup: false
 

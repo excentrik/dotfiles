@@ -204,12 +204,14 @@ defaults to manual Windows session selection, and requires both
 `REX_PROJECT_FOCUS=1` and separately enabled Windows Remote Control for
 automatic focus. `--client-id` accepts an explicit full client ID.
 
-The Rex link deliberately uses `force: false` and `backup: false`. Dotbot's
-`backup: true` moves an existing regular target to a timestamped
-`.dotbot-backup` path before linking, which would violate the installer's
-no-overwrite/no-relocation rule for a local `~/bin/rex-project`. A regular
-conflict therefore remains in place and causes the link operation to fail;
-existing symlinks may be relinked.
+The Rex link deliberately departs from the repository's default link policy in
+`meta/base.yaml` (`relink: true`, `backup: true`) by setting `relink: false`,
+`force: false`, and `backup: false`. Dotbot's `backup: true` relocates an
+existing regular target to a timestamped `.dotbot-backup` path before linking,
+and `relink: true` replaces any mismatched symlink without backup. Keeping all
+three disabled leaves any existing regular file or unrelated symlink at
+`~/bin/rex-project` untouched and fails the link step instead, while an already
+matching managed symlink succeeds idempotently.
 
 ## Git configuration
 
