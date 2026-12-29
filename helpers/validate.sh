@@ -35,6 +35,7 @@ Runs non-mutating validation checks:
   - Host-family package and setup checks
   - Extension discovery, host selection, and active-code integrity checks
   - Dotbot link target checks
+  - Rex project picker syntax, regression, and safe role dry-run checks
   - Direct Bun and Claude dependency dry-run checks
   - Copilot agent/skill format and setup link checks, plus plugin setup checks
   - README generated command documentation drift checks

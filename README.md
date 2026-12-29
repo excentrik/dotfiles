@@ -61,6 +61,68 @@ On Linux/WSL hosts, installs report missing packages from role-local `apt` secti
 
 When combined with `--dry-run`, bootstrap prints the package-manager commands it would run without installing packages. macOS uses role-local Homebrew directives (`tap`, `brew`, and `cask`) instead.
 
+## Rex project picker
+
+The optional `rex` role provides the `rex-project` command for selecting
+verified Git checkouts under a local project root and registers the public
+[Superlogical Community MCP](https://www.superlogical.com/rex/docs/community/community-mcp)
+endpoint in Copilot CLI:
+
+```bash
+~/.dotfiles$ ./install-role rex
+~$ export REX_PROJECT_ROOT="$HOME/src"
+~$ rex-project
+```
+
+Keep `REX_PROJECT_ROOT` in the machine-local `~/.extra`; the repository does
+not choose a project directory. Use `rex-project --list` from any shell to
+inspect candidates without Rex access. Run the interactive picker inside an
+existing terminal pane opened by Rex on the Ubuntu Rex server (plain SSH or WSL
+shells lack the Rex session/window/block context required for interactive
+selection). Type to filter immediate Git checkouts and linked worktrees, use the
+arrow keys to move, press Enter to select, or Esc to cancel. The first selection
+opens one shell at the checkout root; revisits keep the existing tabs and panes.
+
+The default is manual selection: the command prepares or reuses the recorded
+Rex session and reports its label and full ID for selection in Windows Rex. Automatic
+selection requires both `REX_PROJECT_FOCUS=1` and Windows Remote Control enabled
+manually. When more than one client is possible, pass an explicit full ID with
+`--client-id`.
+
+The picker uses the native Rex CLI (server API revision 31 or later), Python 3
+(3.8+) with curses, and Git (2.13+). The role does not install Rex, start a server, change
+Rex or Windows settings, or add itself to a host profile. Keep the private
+identity records under `${XDG_STATE_HOME:-$HOME/.local/state}/rex-projects` out of
+Git. The picker refuses an ambiguous session label instead of adopting it.
+
+If creation is interrupted, the picker can still reuse other verified live
+sessions, but it will not automatically retry or create another while
+`pending.json` is unresolved (Rex's `idempotency_key` only deduplicates for a
+short window rather than across arbitrary delays or restarts, so automatic
+replay could create a duplicate session).
+With no picker running, check the recorded session ID or project label in Rex.
+Only after you confirm that the pending session was never created or is no
+longer live, move `pending.json` out of the state directory and retry. If the
+outcome is unclear, keep the file and use the existing session manually.
+
+Moving or replacing a checkout, or changing its filesystem identity, requires
+recovery rather than automatic reassociation. With no picker running, verify
+that the session ID in `registry.json` is no longer live, back up the registry
+outside Git, and remove only the stale checkout record before retrying.
+
+The role will not overwrite or replace an existing regular file or symlink at
+`~/bin/rex-project`. Move a conflicting file or symlink aside before installing.
+
+MCP setup is skipped when Copilot CLI is missing. An existing `superlogical`
+entry is left unchanged; a conflicting endpoint must be resolved manually.
+When adding the entry, Copilot CLI may reformat its JSONC config. The role
+does not sign in. In a new Copilot session, use `/mcp auth superlogical`
+if prompted. The server requires a Rex Discord membership, and OAuth stays
+in Copilot's local credential store.
+
+Run `VALIDATE_REX_PROJECT_ONLY=1 helpers/validate.sh` to test the picker and
+MCP setup and preview the role without installing it or contacting Rex.
+
 ## Extensions
 
 Optional extensions live under `extensions/<id>/`. Each extension has an

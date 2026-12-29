@@ -4,6 +4,14 @@
 # Depends on every check module sourced by the entry point.
 
 validation_dispatch_focused_mode() {
+  if [ "${VALIDATE_REX_PROJECT_ONLY:-0}" -eq 1 ]; then
+    VALIDATE_PYTHON="$(find_validate_python)"
+    check_python_syntax
+    check_rex_project_picker
+    VALIDATION_MODE_HANDLED=1
+    return 0
+  fi
+
   if [ "${VALIDATE_CORE_ONLY_DISPATCH_PROBE:-0}" -eq 1 ]; then
     validation_run_repository_extension_validators
     VALIDATION_MODE_HANDLED=1
@@ -263,6 +271,7 @@ validation_run_full_suite() {
 
   check_bash_syntax
   check_python_syntax
+  check_rex_project_picker
   check_apt_messages
   check_zsh_syntax
   check_bash_startup
