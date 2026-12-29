@@ -28,7 +28,7 @@ This is a Dotbot-based dotfiles repository with a host/role model. `dotbot`, `do
 
 `meta/base.yaml` links core shell files and common alias scripts, then roles layer on package-specific links and setup scripts. Role YAMLs usually link files from `home_files/` into `~`, may invoke setup scripts from `helpers/`, and can declare Homebrew packages with `tap`/`brew`/`cask` or Linux-family packages with `apt`.
 
-Host profiles are intentionally small role lists. `unix` and `wsl` install Bash, prompt, editor, inputrc, Vim, tmux, Python, Git, direnv, and Copilot setup. `docker` omits Git and Copilot setup but includes Docker/container aliases. `osx` adds Homebrew, zsh, Atuin, OS X defaults, and submodule setup. Claude is optional and installed only when the `claude` role is selected explicitly.
+Host profiles are intentionally small role lists. `unix` and `wsl` install Bash, prompt, editor, inputrc, Vim, tmux, Python, Git, direnv, and Copilot setup; `wsl` also adds `copilot_windows` to mirror managed Copilot skills into `%USERPROFILE%\.copilot\skills`. `docker` omits Git and Copilot setup but includes Docker/container aliases. `osx` adds Homebrew, zsh, Atuin, OS X defaults, and submodule setup. Claude is optional and installed only when the `claude` role is selected explicitly.
 
 Shell startup flows through `home_files/.bash_profile` to `home_files/.bashrc`. `.bashrc` sources `~/.path`, `~/.exports`, and `~/.profile`, then calls `load_aliases()` from `~/.bash_aliases`, which sources every readable `~/.aliases/*.sh`. It then sources `~/.bash_prompt`, `~/.startup`, and `~/.extra` when present.
 
