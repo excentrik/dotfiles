@@ -334,7 +334,11 @@ def run_picker(fixture: RexFixture, *args: str, **env: str) -> subprocess.Comple
 
 
 def run_picker_pty(
-    fixture: RexFixture, keys: bytes = b"\r", args: tuple[str, ...] = (), **env: str
+    fixture: RexFixture,
+    keys: bytes = b"\r",
+    args: tuple[str, ...] = (),
+    on_poll=None,
+    **env: str,
 ) -> tuple[int, bytes]:
     master, slave = pty.openpty()
     process = subprocess.Popen(
@@ -353,7 +357,7 @@ def run_picker_pty(
     deadline = time.monotonic() + 8
     try:
         while process.poll() is None and time.monotonic() < deadline:
-            readable, _, _ = select.select([master], [], [], 0.1)
+            readable, _, _ = select.select([master], [], [], 0.05)
             if readable:
                 try:
                     output.extend(os.read(master, 8192))
@@ -362,6 +366,8 @@ def run_picker_pty(
             if not sent and b"Enter select" in output:
                 os.write(master, keys)
                 sent = True
+            if sent and on_poll is not None:
+                on_poll(process)
         try:
             process.wait(timeout=max(0.1, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
@@ -407,20 +413,17 @@ class RexProjectPickerTests(unittest.TestCase):
     def test_search_and_arrow_selection_are_deterministic(self) -> None:
         status, output = run_picker_pty(self.fixture, keys=b"SpAcE\r")
         self.assertEqual(status, 0, output.decode(errors="replace"))
-        creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
-        request = json.loads(creates[0]["stdin"])
+        request, = self.fixture.requests("session.create")
         self.assertEqual(
             request["initial_windows"][0]["layout"]["block"]["options"]["cwd"],
             str(self.fixture.project_root / "space name 😀;$(not-a-command) session.create"),
         )
 
-
         self.fixture.close()
         self.fixture = RexFixture()
         status, output = run_picker_pty(self.fixture, keys=b"\x1b[B\r")
         self.assertEqual(status, 0, output.decode(errors="replace"))
-        creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
-        request = json.loads(creates[0]["stdin"])
+        request, = self.fixture.requests("session.create")
         self.assertEqual(
             request["initial_windows"][0]["layout"]["block"]["options"]["cwd"],
             str(self.fixture.project_root / "linked-worktree"),
@@ -438,9 +441,7 @@ class RexProjectPickerTests(unittest.TestCase):
         first_text = first_output.decode(errors="replace")
         self.assertIn("session:", first_text)
         self.assertIn("manually", first_text)
-        creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
-        self.assertEqual(len(creates), 1)
-        request = json.loads(creates[0]["stdin"] or "{}")
+        request, = self.fixture.requests("session.create")
         self.assertEqual(
             request["initial_windows"][0]["layout"]["block"]["options"]["cwd"],
             str(self.fixture.project_root / "alpha"),
@@ -448,8 +449,7 @@ class RexProjectPickerTests(unittest.TestCase):
 
         second_status, second_output = run_picker_pty(self.fixture)
         self.assertEqual(second_status, 0, second_output.decode(errors="replace"))
-        creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
-        self.assertEqual(len(creates), 1)
+        self.assertEqual(len(self.fixture.requests("session.create")), 1)
 
     def test_revisit_preserves_renamed_session_structure_and_active_selection(self) -> None:
         status, output = run_picker_pty(self.fixture)
@@ -473,19 +473,17 @@ class RexProjectPickerTests(unittest.TestCase):
         self.assertIn(b"renamed by user", output)
         after = self.fixture.state_json()["sessions"][0]
         self.assertEqual(json.dumps(after, sort_keys=True), before)
-        creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
-        self.assertEqual(len(creates), 1)
+        self.assertEqual(len(self.fixture.requests("session.create")), 1)
 
     def test_replaced_checkout_identity_fails_closed(self) -> None:
         status, output = run_picker_pty(self.fixture)
         self.assertEqual(status, 0, output.decode(errors="replace"))
         original = self.fixture.project_root / "alpha"
         original.rename(self.fixture.home / "original-checkout")
-        self._replace_repo(original)
+        self.fixture._make_repo("alpha")
         status, output = run_picker_pty(self.fixture)
         self.assertNotEqual(status, 0, output.decode(errors="replace"))
-        creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
-        self.assertEqual(len(creates), 1)
+        self.assertEqual(len(self.fixture.requests("session.create")), 1)
 
     def test_moved_checkout_fails_closed(self) -> None:
         status, output = run_picker_pty(self.fixture)
@@ -566,8 +564,7 @@ class RexProjectPickerTests(unittest.TestCase):
                 self.fixture.write_state(state)
                 status, output = run_picker_pty(self.fixture)
                 self.assertNotEqual(status, 0, output.decode(errors="replace"))
-        creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
-        self.assertEqual(len(creates), 0)
+        self.assertEqual(self.fixture.requests("session.create"), [])
 
     def test_closed_recorded_session_is_replaced_only_after_absence_is_verified(self) -> None:
         status, output = run_picker_pty(self.fixture)
@@ -580,17 +577,7 @@ class RexProjectPickerTests(unittest.TestCase):
         self.assertEqual(self.fixture.state_json()["sessions"], [])
         status, output = run_picker_pty(self.fixture)
         self.assertEqual(status, 0, output.decode(errors="replace"))
-        creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
-        self.assertEqual(len(creates), 2)
-
-    def _replace_repo(self, path: Path) -> None:
-        path.mkdir()
-        git("init", "--quiet", cwd=path)
-        git("config", "user.email", "replacement@example.invalid", cwd=path)
-        git("config", "user.name", "Replacement", cwd=path)
-        (path / "README").write_text("replacement", encoding="utf-8")
-        git("add", "README", cwd=path)
-        git("commit", "--quiet", "-m", "replacement", cwd=path)
+        self.assertEqual(len(self.fixture.requests("session.create")), 2)
 
     def test_focus_requires_opt_in_and_explicit_client_when_ambiguous(self) -> None:
         status, output = run_picker_pty(self.fixture)
@@ -671,8 +658,7 @@ class RexProjectPickerTests(unittest.TestCase):
                 (state_root / "registry.json").write_text(invalid, encoding="utf-8")
                 status, output = run_picker_pty(self.fixture)
                 self.assertNotEqual(status, 0, output.decode(errors="replace"))
-        creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
-        self.assertEqual(len(creates), 1)
+        self.assertEqual(len(self.fixture.requests("session.create")), 1)
 
     def test_state_is_not_created_inside_a_checkout(self) -> None:
         checkout = self.fixture.project_root / "alpha"
@@ -699,6 +685,24 @@ class RexProjectPickerTests(unittest.TestCase):
         self.assertIn(b"oversized", output)
         self.assertEqual(self.fixture.state_json()["sessions"], [])
 
+    def test_non_reading_rex_subprocess_times_out_on_large_stdin(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("rex_project_stdin_test", str(PICKER))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[loader.name] = module
+        try:
+            loader.exec_module(module)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                module._run_bounded_rex(
+                    [sys.executable, "-c", "import time; time.sleep(10)"],
+                    env=os.environ.copy(),
+                    input_text="x" * (512 * 1024),
+                    timeout=0.15,
+                )
+        finally:
+            sys.modules.pop(loader.name, None)
+
     def test_concurrent_first_selection_creates_one_session(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -706,8 +710,7 @@ class RexProjectPickerTests(unittest.TestCase):
             results = list(pool.map(lambda _: run_picker_pty(self.fixture), range(2)))
         for status, output in results:
             self.assertEqual(status, 0, output.decode(errors="replace"))
-        creates = [call for call in self.fixture.calls_json() if "session.create" in " ".join(call["args"])]
-        self.assertEqual(len(creates), 1)
+        self.assertEqual(len(self.fixture.requests("session.create")), 1)
 
     def test_uncertain_creation_leaves_pending_state_and_is_not_retried(self) -> None:
         status, output = run_picker_pty(self.fixture, keys=b"main\r")
@@ -750,59 +753,23 @@ class RexProjectPickerTests(unittest.TestCase):
 
     def test_interrupt_during_session_creation_reports_pending_and_exits_130(self) -> None:
         ready_marker = self.fixture.directory / "create-ready"
-        master, slave = pty.openpty()
-        process = subprocess.Popen(
-            [str(PICKER)],
-            cwd=ROOT,
-            env=self.fixture.env(
-                FAKE_REX_CREATE_MODE="block",
-                FAKE_REX_BLOCK_READY=str(ready_marker),
-            ),
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            close_fds=True,
-            start_new_session=True,
-        )
-        os.close(slave)
-        output = bytearray()
-        sent_enter = False
         sent_sigint = False
-        deadline = time.monotonic() + 8
-        try:
-            while process.poll() is None and time.monotonic() < deadline:
-                readable, _, _ = select.select([master], [], [], 0.05)
-                if readable:
-                    try:
-                        output.extend(os.read(master, 8192))
-                    except OSError:
-                        break
-                if not sent_enter and b"Enter select" in output:
-                    os.write(master, b"\r")
-                    sent_enter = True
-                if sent_enter and not sent_sigint and ready_marker.exists():
-                    os.kill(process.pid, signal.SIGINT)
-                    sent_sigint = True
-            try:
-                process.wait(timeout=max(0.1, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                raise AssertionError("rex-project did not exit after SIGINT")
-            while True:
-                readable, _, _ = select.select([master], [], [], 0)
-                if not readable:
-                    break
-                try:
-                    output.extend(os.read(master, 8192))
-                except OSError:
-                    break
-        finally:
-            os.close(master)
 
+        def send_sigint(process: subprocess.Popen[bytes]) -> None:
+            nonlocal sent_sigint
+            if not sent_sigint and ready_marker.exists():
+                os.kill(process.pid, signal.SIGINT)
+                sent_sigint = True
+
+        status, output = run_picker_pty(
+            self.fixture,
+            on_poll=send_sigint,
+            FAKE_REX_CREATE_MODE="block",
+            FAKE_REX_BLOCK_READY=str(ready_marker),
+        )
         text = output.decode(errors="replace")
         self.assertTrue(sent_sigint, text)
-        self.assertEqual(process.returncode, 130, text)
+        self.assertEqual(status, 130, text)
         self.assertIn("interrupted", text)
         self.assertIn("pending.json", text)
         self.assertTrue((self.fixture.picker_state / "pending.json").exists())

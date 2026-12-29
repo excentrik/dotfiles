@@ -343,14 +343,6 @@ def _state_path(projects: list[Project]) -> Path:
     return state
 
 
-def _reject_symlink_components(path: Path) -> None:
-    current = Path(path.anchor)
-    for component in path.parts[1:]:
-        current /= component
-        if os.path.lexists(current) and os.path.islink(current):
-            raise ProjectError("Rex project state contains an unsafe symlink")
-
-
 def _existing_parent(path: Path) -> Path:
     current = path
     while not os.path.lexists(current):
@@ -370,53 +362,61 @@ def _state_is_in_git_worktree(path: Path) -> bool:
     return False
 
 
-def _validate_ancestor_directories(path: Path) -> None:
-    uid = os.getuid()
-    current = Path(path.anchor)
-    for component in (None, *path.parent.parts[1:]):
-        if component is not None:
-            current /= component
-        if not os.path.lexists(current):
-            break
-        info = os.lstat(current)
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            raise ProjectError("Rex project state has an unsafe parent directory")
-        if info.st_uid not in (0, uid):
-            raise ProjectError("Rex project state parent directory has unsafe ownership")
-        if (info.st_mode & 0o022) and not (info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)):
-            raise ProjectError("Rex project state parent directory is writable by others")
+def _validate_dir_stat(info: os.stat_result, uid: int, *, is_leaf: bool) -> None:
+    if not stat.S_ISDIR(info.st_mode):
+        raise ProjectError("Rex project state is not a private directory")
+    if is_leaf:
+        if info.st_uid != uid or (info.st_mode & 0o077):
+            raise ProjectError("Rex project state directory has unsafe ownership or mode")
+        return
+    if info.st_uid not in (0, uid):
+        raise ProjectError("Rex project state parent directory has unsafe ownership")
+    if (info.st_mode & 0o022) and not (info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)):
+        raise ProjectError("Rex project state parent directory is writable by others")
 
 
 def _check_private_directory(path: Path, create: bool) -> None:
-    _reject_symlink_components(path)
-    _validate_ancestor_directories(path)
     if _state_is_in_git_worktree(path):
         raise ProjectError("Rex project state cannot be inside a Git worktree")
-    if create:
-        current = Path(path.anchor)
-        for component in path.parts[1:]:
-            current /= component
-            if not os.path.lexists(current):
+    uid = os.getuid()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    parts = path.parts[1:]
+    try:
+        fd = os.open(path.anchor, dir_flags)
+    except OSError as error:
+        raise ProjectError("Rex project state has an unsafe parent directory") from error
+    try:
+        _validate_dir_stat(os.fstat(fd), uid, is_leaf=not parts)
+        for index, name in enumerate(parts):
+            is_leaf = index == len(parts) - 1
+            created = False
+            try:
+                next_fd = os.open(name, dir_flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    return
                 try:
-                    os.mkdir(current, 0o700)
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                    created = True
                 except FileExistsError:
                     pass
-                else:
-                    os.chmod(current, 0o700)
-    if os.path.lexists(path):
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(path, flags)
-        except OSError as error:
-            raise ProjectError("Rex project state is not a private directory") from error
-        try:
-            info = os.fstat(fd)
-        finally:
+                try:
+                    next_fd = os.open(name, dir_flags, dir_fd=fd)
+                except OSError as error:
+                    raise ProjectError("Rex project state contains an unsafe path component") from error
+            except OSError as error:
+                raise ProjectError("Rex project state contains an unsafe symlink or directory") from error
+            try:
+                if created:
+                    os.fchmod(next_fd, 0o700)
+                _validate_dir_stat(os.fstat(next_fd), uid, is_leaf=is_leaf)
+            except BaseException:
+                os.close(next_fd)
+                raise
             os.close(fd)
-        if not stat.S_ISDIR(info.st_mode):
-            raise ProjectError("Rex project state is not a private directory")
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ProjectError("Rex project state directory has unsafe ownership or mode")
+            fd = next_fd
+    finally:
+        os.close(fd)
 
 
 def _check_state_file(path: Path) -> None:
@@ -527,32 +527,57 @@ def _run_bounded_rex(
     )
     deadline = time.monotonic() + timeout
     output = bytearray()
+    payload = input_text.encode("utf-8") if input_text is not None else b""
+    offset = 0
+    stdin_fd: int | None = None
     try:
-        if input_text is not None and process.stdin is not None:
-            try:
-                process.stdin.write(input_text.encode("utf-8"))
-            except BrokenPipeError:
-                pass
-            finally:
-                try:
-                    process.stdin.close()
-                except OSError:
-                    pass
         assert process.stdout is not None
         stdout_fd = process.stdout.fileno()
-        while True:
+        os.set_blocking(stdout_fd, False)
+        if input_text is not None and process.stdin is not None:
+            if payload:
+                stdin_fd = process.stdin.fileno()
+                os.set_blocking(stdin_fd, False)
+            else:
+                process.stdin.close()
+        stdout_open = True
+        while stdout_open or stdin_fd is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(command, timeout)
-            readable, _, _ = select.select([stdout_fd], [], [], remaining)
-            if not readable:
+            readable, writable, _ = select.select(
+                [stdout_fd] if stdout_open else [],
+                [stdin_fd] if stdin_fd is not None else [],
+                [],
+                remaining,
+            )
+            if not readable and not writable:
                 raise subprocess.TimeoutExpired(command, timeout)
-            chunk = os.read(stdout_fd, min(65536, max_bytes + 1 - len(output)))
-            if not chunk:
-                break
-            output.extend(chunk)
-            if len(output) > max_bytes:
-                raise ProjectError("Rex returned an oversized response")
+            if writable and stdin_fd is not None:
+                try:
+                    offset += os.write(stdin_fd, payload[offset : offset + 65536])
+                except BlockingIOError:
+                    pass
+                except BrokenPipeError:
+                    offset = len(payload)
+                if offset >= len(payload):
+                    assert process.stdin is not None
+                    try:
+                        process.stdin.close()
+                    except OSError:
+                        pass
+                    stdin_fd = None
+            if readable:
+                try:
+                    chunk = os.read(stdout_fd, min(65536, max_bytes + 1 - len(output)))
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    stdout_open = False
+                else:
+                    output.extend(chunk)
+                    if len(output) > max_bytes:
+                        raise ProjectError("Rex returned an oversized response")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, timeout)
@@ -568,16 +593,16 @@ def _run_bounded_rex(
             pass
         raise
     finally:
-        if process.stdout is not None:
-            try:
-                process.stdout.close()
-            except OSError:
-                pass
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
     try:
-        text = output.decode("utf-8")
+        return returncode, output.decode("utf-8")
     except UnicodeDecodeError as error:
         raise ProjectError("Rex returned invalid UTF-8 data") from error
-    return returncode, text
 
 
 class Rex:
@@ -679,6 +704,41 @@ def get_context(executable: str) -> RexContext:
     )
 
 
+def _validate_transaction_fields(entry: Any, context: str) -> str:
+    if not isinstance(entry, dict):
+        raise ProjectError(f"{context} is invalid")
+    identity_key = entry.get("identity_key")
+    identity = entry.get("identity")
+    scope = entry.get("scope")
+    label = entry.get("label")
+    transaction_id = entry.get("transaction_id")
+    if (
+        not isinstance(identity_key, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", identity_key)
+        or not isinstance(identity, dict)
+        or not isinstance(scope, dict)
+        or not isinstance(label, str)
+        or not label
+        or len(label.encode()) > 128
+        or _contains_control(label)
+        or not isinstance(transaction_id, str)
+        or not transaction_id
+        or len(transaction_id.encode()) > 128
+        or _contains_control(transaction_id)
+    ):
+        raise ProjectError(f"{context} is invalid")
+    if _identity_key(identity) != identity_key:
+        raise ProjectError(f"{context} has an invalid checkout identity")
+    if set(scope) != {"endpoint", "host_id", "account"} or any(
+        not isinstance(scope.get(key), str)
+        or len(scope[key].encode()) > 1024
+        or _contains_control(scope[key])
+        for key in scope
+    ):
+        raise ProjectError(f"{context} is invalid")
+    return identity_key
+
+
 def _validate_registry(data: Any) -> list[dict[str, Any]]:
     if data is _MISSING:
         return []
@@ -690,39 +750,8 @@ def _validate_registry(data: Any) -> list[dict[str, Any]]:
     identities: set[str] = set()
     sessions: set[str] = set()
     for record in data["records"]:
-        if not isinstance(record, dict):
-            raise ProjectError("Rex project registry is invalid")
-        identity_key = record.get("identity_key")
-        session_id = record.get("session_id")
-        if (
-            not isinstance(identity_key, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", identity_key)
-            or not isinstance(record.get("identity"), dict)
-            or not isinstance(record.get("scope"), dict)
-            or not isinstance(record.get("label"), str)
-            or not isinstance(record.get("transaction_id"), str)
-            or not record["transaction_id"]
-        ):
-            raise ProjectError("Rex project registry is invalid")
-        _full_id(session_id, "session")
-        if _identity_key(record["identity"]) != identity_key:
-            raise ProjectError("Rex project registry has an invalid checkout identity")
-        if (
-            len(record["label"].encode()) > 128
-            or not record["label"]
-            or _contains_control(record["label"])
-            or len(record["transaction_id"].encode()) > 128
-            or _contains_control(record["transaction_id"])
-        ):
-            raise ProjectError("Rex project registry is invalid")
-        scope = record["scope"]
-        if set(scope) != {"endpoint", "host_id", "account"} or any(
-            not isinstance(scope.get(key), str)
-            or len(scope[key].encode()) > 1024
-            or _contains_control(scope[key])
-            for key in scope
-        ):
-            raise ProjectError("Rex project registry is invalid")
+        identity_key = _validate_transaction_fields(record, "Rex project registry")
+        session_id = _full_id(record.get("session_id"), "session")
         if identity_key in identities or session_id in sessions:
             raise ProjectError("Rex project registry has duplicate ownership")
         identities.add(identity_key)
@@ -736,36 +765,7 @@ def _validate_pending(data: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict) or data.get("version") != VERSION:
         raise ProjectError("Rex project pending transaction is invalid")
-    for key in ("transaction_id", "identity_key", "identity", "scope", "label"):
-        if key not in data:
-            raise ProjectError("Rex project pending transaction is invalid")
-    if not isinstance(data["transaction_id"], str) or not data["transaction_id"]:
-        raise ProjectError("Rex project pending transaction is invalid")
-    if not isinstance(data["identity_key"], str) or not re.fullmatch(
-        r"[0-9a-f]{64}", data["identity_key"]
-    ):
-        raise ProjectError("Rex project pending transaction is invalid")
-    if not isinstance(data["identity"], dict) or not isinstance(data["scope"], dict):
-        raise ProjectError("Rex project pending transaction is invalid")
-    if _identity_key(data["identity"]) != data["identity_key"]:
-        raise ProjectError("Rex project pending transaction has an invalid checkout identity")
-    if (
-        not isinstance(data["label"], str)
-        or not data["label"]
-        or len(data["label"].encode()) > 128
-        or _contains_control(data["label"])
-        or len(data["transaction_id"].encode()) > 128
-        or _contains_control(data["transaction_id"])
-    ):
-        raise ProjectError("Rex project pending transaction is invalid")
-    scope = data["scope"]
-    if set(scope) != {"endpoint", "host_id", "account"} or any(
-        not isinstance(scope.get(key), str)
-        or len(scope[key].encode()) > 1024
-        or _contains_control(scope[key])
-        for key in scope
-    ):
-        raise ProjectError("Rex project pending transaction is invalid")
+    _validate_transaction_fields(data, "Rex project pending transaction")
     if "session_id" in data:
         _full_id(data["session_id"], "session")
         if not isinstance(data.get("layout_verified"), bool):
@@ -830,6 +830,13 @@ def _creator_supports_cwd(rex: Rex) -> None:
     raise ProjectError("Rex terminal shells do not support a working directory")
 
 
+RECORD_FIELDS = ("identity_key", "identity", "scope", "label", "session_id", "transaction_id")
+
+
+def _registry_record(source: dict[str, Any]) -> dict[str, Any]:
+    return {field: source[field] for field in RECORD_FIELDS}
+
+
 def _create_session(
     rex: Rex,
     project: Project,
@@ -892,16 +899,7 @@ def _create_session(
         pending["layout_verified"] = True
         _atomic_json(pending_path, pending)
         records[:] = [record for record in records if record["identity_key"] != project.identity_key]
-        records.append(
-            {
-                "identity_key": project.identity_key,
-                "identity": project.identity,
-                "scope": scope,
-                "label": label,
-                "session_id": session_id,
-                "transaction_id": transaction_id,
-            }
-        )
+        records.append(_registry_record(pending))
         _atomic_json(registry_path, {"version": VERSION, "records": records})
         _remove_file(pending_path)
         return session_id
@@ -1003,49 +1001,28 @@ def prepare_session(project: Project, context: RexContext, executable: str) -> P
                 ):
                     raise ProjectError(f"Rex project creation has conflicting live sessions; check {pending_file}")
                 records[:] = [entry for entry in records if entry is not record]
-                records.append(
-                    {
-                        "identity_key": pending["identity_key"],
-                        "identity": pending["identity"],
-                        "scope": pending["scope"],
-                        "label": pending["label"],
-                        "session_id": pending_session,
-                        "transaction_id": pending["transaction_id"],
-                    }
-                )
+                records.append(_registry_record(pending))
                 _atomic_json(registry_path, {"version": VERSION, "records": records})
                 _remove_file(pending_path)
             return PreparedSession(pending_session, live_by_id[pending_session]["label"])
 
-        if record is not None:
+        if record is not None and record["session_id"] in live_by_id:
             session_id = record["session_id"]
-            if session_id in live_by_id:
-                return PreparedSession(session_id, live_by_id[session_id]["label"])
-            if live_labels & (candidate_labels | {record["label"]}):
-                raise ProjectError("a live unregistered Rex session conflicts with this project label")
-            session_id = _create_session(
-                rex,
-                project,
-                context.scope,
-                record["label"],
-                pending_path,
-                registry_path,
-                records,
-            )
-            return PreparedSession(session_id, record["label"])
+            return PreparedSession(session_id, live_by_id[session_id]["label"])
 
-        if live_labels & candidate_labels:
+        target_label = record["label"] if record is not None else project.label
+        if live_labels & (candidate_labels | {target_label}):
             raise ProjectError("a live unregistered Rex session conflicts with this project label")
         session_id = _create_session(
             rex,
             project,
             context.scope,
-            project.label,
+            target_label,
             pending_path,
             registry_path,
             records,
         )
-        return PreparedSession(session_id, project.label)
+        return PreparedSession(session_id, target_label)
 
 
 def _client_is_connected(client: dict[str, Any]) -> bool:

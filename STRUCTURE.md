@@ -192,17 +192,12 @@ The optional `atuin` role is not enabled by any host profile. Opt in with
 
 The optional `rex` role is also absent from core host profiles. Select it
 explicitly with `./install-role rex` (or as an extra role for a host). It
-declares the existing `git` and `python3` platform prerequisites and links
-`home_files/bin/rex-project` to `~/bin/rex-project`. `helpers/rex_mcp_setup.py`
-uses an existing Copilot CLI to register only the public `superlogical` HTTP
-endpoint in user MCP configuration, without replacing existing entries or
-managing OAuth. The role does not install Rex, alter Rex or Windows settings,
-or create sessions. Configure the
-machine-local `REX_PROJECT_ROOT` export in `~/.extra`. The picker keeps private
-identity records under `${XDG_STATE_HOME:-$HOME/.local/state}/rex-projects`,
-defaults to manual Windows session selection, and requires both
-`REX_PROJECT_FOCUS=1` and separately enabled Windows Remote Control for
-automatic focus. `--client-id` accepts an explicit full client ID.
+declares `git` and `python3` apt prerequisites, links
+`home_files/bin/rex-project` to `~/bin/rex-project`, and runs
+`helpers/rex_mcp_setup.py` to register only the public `superlogical` HTTP
+endpoint in Copilot CLI user configuration without replacing existing entries
+or managing OAuth. See `README.md` (`## Rex project picker`) for runtime
+configuration, focus opt-in, state storage, and recovery.
 
 The Rex link deliberately departs from the repository's default link policy in
 `meta/base.yaml` (`relink: true`, `backup: true`) by setting `relink: false`,
