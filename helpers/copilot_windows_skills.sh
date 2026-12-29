@@ -8,7 +8,6 @@ MANAGED_MANIFEST_HEADER='# Managed by dotfiles; do not edit.'
 PREVIOUS_MANAGED_SKILLS=()
 ORPHAN_SKILLS=()
 INSTALLED_NEW_SKILLS=()
-REPLACED_OR_REMOVED_SKILLS=()
 SYNC_WORKSPACE=""
 SYNC_LOCK_DIR=""
 LOCK_ACQUIRED=0
@@ -373,32 +372,40 @@ cleanup_sync_workspace() {
     local backup_dir
     local restore_failed=0
 
+    trap '' INT TERM
+
     if [ -n "${SYNC_WORKSPACE}" ]; then
         if [ "${SYNC_COMPLETED}" -ne 1 ]; then
             for skill in "${INSTALLED_NEW_SKILLS[@]+"${INSTALLED_NEW_SKILLS[@]}"}"; do
                 target_dir="${WINDOWS_SKILLS_DIR}/${skill}"
-                if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
+                if [ ! -d "${SYNC_WORKSPACE}/${skill}.backup" ] &&
+                    { [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; }; then
                     if ! rm -rf -- "${target_dir}"; then
                         echo "warning: unable to roll back newly installed Windows Copilot skill: ${target_dir}" >&2
                     fi
                 fi
             done
 
-            for skill in "${REPLACED_OR_REMOVED_SKILLS[@]+"${REPLACED_OR_REMOVED_SKILLS[@]}"}"; do
+            for backup_dir in "${SYNC_WORKSPACE}"/*.backup; do
+                [ -d "${backup_dir}" ] || continue
+                skill="${backup_dir##*/}"
+                skill="${skill%.backup}"
+                if ! validate_windows_skill_name "${skill}"; then
+                    echo "warning: skipping unexpected backup directory during rollback: ${backup_dir}" >&2
+                    restore_failed=1
+                    continue
+                fi
                 target_dir="${WINDOWS_SKILLS_DIR}/${skill}"
-                backup_dir="${SYNC_WORKSPACE}/${skill}.backup"
-                if [ -d "${backup_dir}" ]; then
-                    if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
-                        if ! mv -- "${target_dir}" "${SYNC_WORKSPACE}/${skill}.aborted"; then
-                            echo "warning: unable to move aside partial Windows Copilot skill ${skill}; backup retained at ${backup_dir}" >&2
-                            restore_failed=1
-                            continue
-                        fi
-                    fi
-                    if ! mv -- "${backup_dir}" "${target_dir}"; then
-                        echo "warning: unable to restore previous Windows Copilot skill: ${skill}; backup retained at ${backup_dir}" >&2
+                if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
+                    if ! mv -- "${target_dir}" "${SYNC_WORKSPACE}/${skill}.aborted"; then
+                        echo "warning: unable to move aside partial Windows Copilot skill ${skill}; backup retained at ${backup_dir}" >&2
                         restore_failed=1
+                        continue
                     fi
+                fi
+                if ! mv -- "${backup_dir}" "${target_dir}"; then
+                    echo "warning: unable to restore previous Windows Copilot skill: ${skill}; backup retained at ${backup_dir}" >&2
+                    restore_failed=1
                 fi
             done
         fi
@@ -436,7 +443,6 @@ apply_staged_windows_skills() {
                 echo "error: unable to replace managed Windows Copilot skill: ${skill}" >&2
                 return 1
             fi
-            REPLACED_OR_REMOVED_SKILLS+=("${skill}")
             if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
                 echo "error: Windows Copilot skill target reappeared during swap: ${target_dir}" >&2
                 return 1
@@ -450,11 +456,11 @@ apply_staged_windows_skills() {
                 echo "error: Windows Copilot skill target appeared before install: ${target_dir}" >&2
                 return 1
             fi
+            INSTALLED_NEW_SKILLS+=("${skill}")
             if ! mv -- "${staging_dir}" "${target_dir}"; then
                 echo "error: unable to install managed Windows Copilot skill: ${skill}" >&2
                 return 1
             fi
-            INSTALLED_NEW_SKILLS+=("${skill}")
         fi
         echo "Synchronized Copilot skill to Windows: ${skill}"
     done
@@ -467,7 +473,6 @@ apply_staged_windows_skills() {
                 echo "error: unable to remove obsolete Windows Copilot skill: ${orphan}" >&2
                 return 1
             fi
-            REPLACED_OR_REMOVED_SKILLS+=("${orphan}")
             echo "Removed obsolete managed Copilot skill from Windows: ${orphan}"
         fi
     done

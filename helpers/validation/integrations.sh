@@ -1736,6 +1736,52 @@ SH
     echo "Expected successful rollback to remove staging workspace." >&2
     return 1
   fi
+
+  # Simulate SIGTERM immediately after a backup rename (before any post-mv bookkeeping).
+  tmp_bin="$(validation_workspace copilot-windows-sigterm-bin)"
+  windows_profile="$(validation_workspace copilot-windows-sigterm-profile)"
+  mkdir -p "${windows_profile}/.copilot/skills/evidence-research"
+  printf '%s\n' "pre-signal-version" > "${windows_profile}/.copilot/skills/evidence-research/marker.txt"
+  printf '%s\n' \
+    '# Managed by dotfiles; do not edit.' \
+    evidence-research \
+    > "${windows_profile}/.copilot/.dotfiles-managed-skills"
+
+  cat > "${tmp_bin}/mv" <<SH
+#!/usr/bin/env bash
+"${real_mv}" "\$@"
+status="\$?"
+for arg in "\$@"; do
+  case "\${arg}" in
+    */evidence-research.backup)
+      kill -TERM "\${PPID}"
+      ;;
+  esac
+done
+exit "\${status}"
+SH
+  chmod +x "${tmp_bin}/mv"
+
+  if output="$(
+    env -u USERPROFILE \
+      DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+      PATH="${tmp_bin}:${PATH}" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected SIGTERM after backup rename to abort sync." >&2
+    return 1
+  fi
+  if [ "$(cat "${windows_profile}/.copilot/skills/evidence-research/marker.txt")" != "pre-signal-version" ] ||
+    [ "$(cat "${windows_profile}/.copilot/.dotfiles-managed-skills")" != $'# Managed by dotfiles; do not edit.\nevidence-research' ]; then
+    echo "Expected SIGTERM right after backup rename to restore the backed-up skill from workspace." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+  if find "${windows_profile}/.copilot" -mindepth 1 -maxdepth 1 \
+    -name '.dotfiles-skill-sync.*' -print -quit | grep -q .; then
+    echo "Expected SIGTERM rollback to remove staging workspace and lock." >&2
+    return 1
+  fi
 }
 
 copilot_windows_check_cache_cleanup_failure() {
