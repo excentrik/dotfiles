@@ -89,15 +89,8 @@ activate_tmux_guards() {
 
 if [ ! -x "$tpm_install" ]; then
   echo "TPM install script not found at $tpm_install; skipping tmux plugin install." >&2
-  activate_tmux_guards
-  exit 0
+elif [ ! -d "$resurrect_dir" ] || [ ! -d "$continuum_dir" ]; then
+  tmux start-server \; set-environment -g TMUX_PLUGIN_MANAGER_PATH "$tmux_plugin_manager_path"
+  "$tpm_install"
 fi
-
-if [ -d "$resurrect_dir" ] && [ -d "$continuum_dir" ]; then
-  activate_tmux_guards
-  exit 0
-fi
-
-tmux start-server \; set-environment -g TMUX_PLUGIN_MANAGER_PATH "$tmux_plugin_manager_path"
-"$tpm_install"
 activate_tmux_guards
