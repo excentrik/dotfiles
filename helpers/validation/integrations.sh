@@ -1285,6 +1285,602 @@ SH
   rm -rf "${tmp_home}" "${tmp_bin}"
 }
 
+copilot_windows_write_fake_copilot() {
+  local bin_dir="$1"
+
+  cat > "${bin_dir}/copilot" <<'SH'
+#!/usr/bin/env bash
+case "$1" in
+  --version) printf '%s\n' 'GitHub Copilot CLI 1.0.60' ;;
+  *) printf '%s\n' "$*" ;;
+esac
+SH
+  chmod +x "${bin_dir}/copilot"
+}
+
+copilot_windows_check_host_scoping() {
+  local host
+  local tmp_home
+  local tmp_bin
+  local windows_profile
+  local expanded
+
+  if ! grep -Eq '^[[:space:]]*-[[:space:]]*copilot_windows:' "${BASE_DIR}/meta/hosts/wsl.yaml"; then
+    echo "Expected meta/hosts/wsl.yaml to include copilot_windows." >&2
+    return 1
+  fi
+  for host in unix docker osx; do
+    if grep -Eq '^[[:space:]]*-[[:space:]]*copilot_windows:' "${BASE_DIR}/meta/hosts/${host}.yaml"; then
+      echo "Expected meta/hosts/${host}.yaml not to include copilot_windows." >&2
+      return 1
+    fi
+  done
+
+  ROLE_DEPS_ROOTS=()
+  role_deps_expand_roles copilot_windows || return 1
+  expanded="${EXPANDED_ROLES[*]}"
+  if [ "${expanded}" != "copilot copilot_windows" ]; then
+    echo "Expected copilot_windows to depend on copilot; got: ${expanded}" >&2
+    return 1
+  fi
+
+  tmp_home="$(validation_workspace copilot-windows-scoping-home)"
+  tmp_bin="$(validation_workspace copilot-windows-scoping-bin)"
+  windows_profile="$(validation_workspace copilot-windows-scoping-profile)"
+  copilot_windows_write_fake_copilot "${tmp_bin}"
+
+  if ! env -u COPILOT_HOME \
+    HOME="${tmp_home}" \
+    VOLTA_HOME="${tmp_home}/.volta" \
+    PATH="${tmp_bin}:${PATH}" \
+    DOTFILES_COPILOT_IMPECCABLE=0 \
+    DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+    helpers/copilot_setup.sh >/dev/null 2>&1; then
+    echo "Expected shared copilot_setup.sh to succeed independently of Windows skill sync." >&2
+    return 1
+  fi
+  if [ -e "${windows_profile}/.copilot" ]; then
+    echo "Expected shared copilot_setup.sh not to write to Windows profile." >&2
+    return 1
+  fi
+}
+
+copilot_windows_check_sync_upgrade_and_orphans() {
+  local windows_profile
+  local skill
+  local expected_manifest
+  local diff_output
+
+  windows_profile="$(validation_workspace copilot-windows-sync-profile)"
+  mkdir -p "${windows_profile}/.copilot/skills/grill-with-docs" \
+    "${windows_profile}/.copilot/skills/windows-only"
+  cp "${BASE_DIR}/home_files/.copilot/skills/grill-with-docs/SKILL.md" \
+    "${windows_profile}/.copilot/skills/grill-with-docs/SKILL.md"
+  printf '%s\n' "stale" > "${windows_profile}/.copilot/skills/grill-with-docs/stale.txt"
+  printf '%s\n' "Windows-only skill" > "${windows_profile}/.copilot/skills/windows-only/SKILL.md"
+
+  if ! env -u USERPROFILE \
+    DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+    helpers/copilot_windows_skills.sh >/dev/null 2>&1; then
+    echo "Expected copilot_windows_skills.sh to mirror managed skills to Windows." >&2
+    return 1
+  fi
+
+  for skill in evidence-research grill-with-docs handoff personal-review tdd teach; do
+    if [ ! -d "${windows_profile}/.copilot/skills/${skill}" ] ||
+      [ -L "${windows_profile}/.copilot/skills/${skill}" ]; then
+      echo "Expected ${skill} to be copied as a Windows skill directory." >&2
+      return 1
+    fi
+    if ! diff_output="$(diff -rq -x '__pycache__' -x '.pytest_cache' -x '*.pyc' \
+      "${BASE_DIR}/home_files/.copilot/skills/${skill}" \
+      "${windows_profile}/.copilot/skills/${skill}" 2>&1)"; then
+      echo "Windows Copilot skill tree is out of sync for ${skill}:" >&2
+      echo "${diff_output}" >&2
+      return 1
+    fi
+  done
+
+  if [ -e "${windows_profile}/.copilot/skills/grill-with-docs/stale.txt" ] ||
+    [ "$(cat "${windows_profile}/.copilot/skills/windows-only/SKILL.md")" != "Windows-only skill" ]; then
+    echo "Expected Windows skill sync to remove stale files while preserving unrelated skills." >&2
+    return 1
+  fi
+
+  expected_manifest="$(printf '%s\n' \
+    '# Managed by dotfiles; do not edit.' \
+    evidence-research \
+    grill-with-docs \
+    handoff \
+    personal-review \
+    tdd \
+    teach)"
+  if [ "$(cat "${windows_profile}/.copilot/.dotfiles-managed-skills")" != "${expected_manifest}" ]; then
+    echo "Unexpected Windows Copilot managed-skills manifest contents." >&2
+    return 1
+  fi
+  if find "${windows_profile}/.copilot" -mindepth 1 -maxdepth 1 \
+    -name '.dotfiles-skill-sync.*' -print -quit | grep -q .; then
+    echo "Expected successful Windows skill sync to remove its staging workspace and lock." >&2
+    return 1
+  fi
+
+  # Verify manifest-tracked upgrade replacement and orphan removal.
+  printf '%s\n' "drifted-edit" >> "${windows_profile}/.copilot/skills/grill-with-docs/SKILL.md"
+  printf '%s\n' "drifted-extra" > "${windows_profile}/.copilot/skills/grill-with-docs/drifted.txt"
+  mkdir -p "${windows_profile}/.copilot/skills/retired-skill"
+  printf '%s\n' "retired" > "${windows_profile}/.copilot/skills/retired-skill/SKILL.md"
+  printf '%s\n' "retired-skill" >> "${windows_profile}/.copilot/.dotfiles-managed-skills"
+
+  if ! env -u USERPROFILE \
+    DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+    helpers/copilot_windows_skills.sh >/dev/null 2>&1; then
+    echo "Expected repeated Windows skill sync to upgrade managed skills and remove orphans." >&2
+    return 1
+  fi
+  if [ -e "${windows_profile}/.copilot/skills/grill-with-docs/drifted.txt" ] ||
+    ! cmp -s \
+      "${BASE_DIR}/home_files/.copilot/skills/grill-with-docs/SKILL.md" \
+      "${windows_profile}/.copilot/skills/grill-with-docs/SKILL.md"; then
+    echo "Expected manifest-owned Windows skill to be replaced without drift." >&2
+    return 1
+  fi
+  if [ -e "${windows_profile}/.copilot/skills/retired-skill" ]; then
+    echo "Expected obsolete managed skill listed in previous manifest to be removed." >&2
+    return 1
+  fi
+  if [ "$(cat "${windows_profile}/.copilot/skills/windows-only/SKILL.md")" != "Windows-only skill" ] ||
+    [ "$(cat "${windows_profile}/.copilot/.dotfiles-managed-skills")" != "${expected_manifest}" ]; then
+    echo "Expected orphan cleanup to preserve unrelated skills and refresh manifest." >&2
+    return 1
+  fi
+}
+
+copilot_windows_check_profile_resolution() {
+  local tmp_bin
+  local env_profile
+  local cmd_profile
+  local symlink_profile
+  local symlink_parent_root
+  local symlink_parent_target
+  local output
+  local bad_profile
+
+  tmp_bin="$(validation_workspace copilot-windows-resolve-bin)"
+  env_profile="$(validation_workspace copilot-windows-env-profile)"
+  cmd_profile="$(validation_workspace copilot-windows-cmd-profile)"
+
+  cat > "${tmp_bin}/wslpath" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = "-u" ]; then
+  case "\$2" in
+    'C:\\Users\\StubUser') printf '%s\\n' '${env_profile}' ;;
+    'C:\\Users\\R&D') printf '%s\\n' '${cmd_profile}' ;;
+    *) exit 1 ;;
+  esac
+else
+  exit 1
+fi
+SH
+  chmod +x "${tmp_bin}/wslpath"
+
+  cat > "${tmp_bin}/cmd.exe" <<'SH'
+#!/usr/bin/env bash
+if [ "$1" = "/d" ] && [ "$2" = "/v:on" ] && [ "$3" = "/c" ]; then
+  printf 'C:\\Users\\R&D\r\n'
+  exit 0
+fi
+exit 1
+SH
+  chmod +x "${tmp_bin}/cmd.exe"
+
+  if ! output="$(
+    env -u DOTFILES_COPILOT_WINDOWS_PROFILE \
+      USERPROFILE='C:\Users\StubUser' \
+      PATH="${tmp_bin}:/usr/bin:/bin" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected USERPROFILE + wslpath resolution to succeed:" >&2
+    echo "${output}" >&2
+    return 1
+  fi
+  if [ ! -f "${env_profile}/.copilot/skills/tdd/SKILL.md" ]; then
+    echo "Expected USERPROFILE resolution to mirror skills into converted WSL path." >&2
+    return 1
+  fi
+
+  if ! output="$(
+    env -u DOTFILES_COPILOT_WINDOWS_PROFILE -u USERPROFILE \
+      PATH="${tmp_bin}:/usr/bin:/bin" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected cmd.exe delayed-expansion fallback to succeed:" >&2
+    echo "${output}" >&2
+    return 1
+  fi
+  if [ ! -f "${cmd_profile}/.copilot/skills/tdd/SKILL.md" ]; then
+    echo "Expected cmd.exe fallback to mirror skills into converted WSL path." >&2
+    return 1
+  fi
+
+  cat > "${tmp_bin}/cmd.exe" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+  chmod +x "${tmp_bin}/cmd.exe"
+
+  if ! output="$(
+    env -u DOTFILES_COPILOT_WINDOWS_PROFILE -u USERPROFILE \
+      PATH="${tmp_bin}:/usr/bin:/bin" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected unresolved automatic profile lookup to warn and exit 0:" >&2
+    echo "${output}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${output}" | grep -Fq "warning: skipping Windows Copilot skill sync"; then
+    echo "Expected warning message when automatic Windows profile lookup fails; got:" >&2
+    echo "${output}" >&2
+    return 1
+  fi
+
+  symlink_profile="${env_profile}.link"
+  ln -s "${env_profile}" "${symlink_profile}"
+  symlink_parent_root="$(validation_workspace copilot-windows-symlink-parent)"
+  symlink_parent_target="$(validation_workspace copilot-windows-symlink-target)"
+  mkdir -p "${symlink_parent_target}/nested-profile"
+  ln -s "${symlink_parent_target}" "${symlink_parent_root}/parent-link"
+  for bad_profile in "" "/" "//" "${env_profile}/missing" "${symlink_profile}" "${symlink_parent_root}/parent-link/nested-profile" "${env_profile}/../bad" "relative\\path"; do
+    if output="$(
+      env -u USERPROFILE \
+        DOTFILES_COPILOT_WINDOWS_PROFILE="${bad_profile}" \
+        PATH="${tmp_bin}:/usr/bin:/bin" \
+        helpers/copilot_windows_skills.sh 2>&1
+    )"; then
+      echo "Expected invalid explicit DOTFILES_COPILOT_WINDOWS_PROFILE='${bad_profile}' to fail closed." >&2
+      rm -f "${symlink_profile}"
+      return 1
+    fi
+    if ! printf '%s\n' "${output}" | grep -Fq "error:"; then
+      echo "Expected explicit profile error diagnostic for '${bad_profile}'; got: ${output}" >&2
+      rm -f "${symlink_profile}"
+      return 1
+    fi
+  done
+  if [ -e "${symlink_parent_target}/nested-profile/.copilot" ]; then
+    echo "Expected symlinked profile parent rejection not to create .copilot in target." >&2
+    rm -f "${symlink_profile}"
+    return 1
+  fi
+  rm -f "${symlink_profile}"
+}
+
+copilot_windows_assert_refusal() {
+  local label="$1"
+  local windows_profile="$2"
+  local expected_error="$3"
+  local output
+
+  if output="$(
+    env -u USERPROFILE \
+      DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected Windows skill sync refusal for ${label}." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${output}" | grep -Fq "${expected_error}"; then
+    echo "Expected error '${expected_error}' for ${label}; got: ${output}" >&2
+    return 1
+  fi
+  if [ -d "${windows_profile}/.copilot" ] &&
+    find "${windows_profile}/.copilot" -mindepth 1 -maxdepth 1 \
+      -name '.dotfiles-skill-sync.*' -print -quit | grep -q .; then
+    echo "Expected refusal for ${label} not to leave staging workspaces behind." >&2
+    return 1
+  fi
+}
+
+copilot_windows_check_refusals() {
+  local windows_profile
+  local external_dir
+
+  windows_profile="$(validation_workspace copilot-windows-file-conflict)"
+  mkdir -p "${windows_profile}/.copilot/skills"
+  printf '%s\n' "conflict" > "${windows_profile}/.copilot/skills/evidence-research"
+  copilot_windows_assert_refusal \
+    "file conflict" \
+    "${windows_profile}" \
+    "refusing to replace an unrelated Windows Copilot skill target" || return 1
+  if [ "$(cat "${windows_profile}/.copilot/skills/evidence-research")" != "conflict" ]; then
+    echo "Expected conflicting file to remain untouched." >&2
+    return 1
+  fi
+
+  windows_profile="$(validation_workspace copilot-windows-symlink-skill)"
+  external_dir="$(validation_workspace copilot-windows-external)"
+  mkdir -p "${windows_profile}/.copilot/skills"
+  ln -s "${external_dir}" "${windows_profile}/.copilot/skills/evidence-research"
+  copilot_windows_assert_refusal \
+    "symlink skill target" \
+    "${windows_profile}" \
+    "refusing to replace an unrelated Windows Copilot skill target" || return 1
+  if [ ! -L "${windows_profile}/.copilot/skills/evidence-research" ]; then
+    echo "Expected conflicting skill symlink to remain untouched." >&2
+    return 1
+  fi
+
+  windows_profile="$(validation_workspace copilot-windows-symlink-copilot)"
+  ln -s "${external_dir}" "${windows_profile}/.copilot"
+  copilot_windows_assert_refusal \
+    "symlink .copilot directory" \
+    "${windows_profile}" \
+    "refusing to use an unrelated Windows Copilot path" || return 1
+
+  windows_profile="$(validation_workspace copilot-windows-symlink-skills)"
+  mkdir -p "${windows_profile}/.copilot"
+  ln -s "${external_dir}" "${windows_profile}/.copilot/skills"
+  copilot_windows_assert_refusal \
+    "symlink skills directory" \
+    "${windows_profile}" \
+    "refusing to use an unrelated Windows Copilot skills path" || return 1
+
+  windows_profile="$(validation_workspace copilot-windows-bad-manifest)"
+  mkdir -p "${windows_profile}/.copilot/skills"
+  printf '%s\n' "not-dotfiles" > "${windows_profile}/.copilot/.dotfiles-managed-skills"
+  copilot_windows_assert_refusal \
+    "unheadered manifest" \
+    "${windows_profile}" \
+    "refusing to replace an unrelated Copilot managed-skills manifest" || return 1
+  if [ "$(cat "${windows_profile}/.copilot/.dotfiles-managed-skills")" != "not-dotfiles" ]; then
+    echo "Expected unrelated manifest to remain untouched." >&2
+    return 1
+  fi
+
+  windows_profile="$(validation_workspace copilot-windows-modified-skill)"
+  mkdir -p "${windows_profile}/.copilot/skills/grill-with-docs"
+  cp "${BASE_DIR}/home_files/.copilot/skills/grill-with-docs/SKILL.md" \
+    "${windows_profile}/.copilot/skills/grill-with-docs/SKILL.md"
+  printf '%s\n' "user-modified" >> "${windows_profile}/.copilot/skills/grill-with-docs/SKILL.md"
+  copilot_windows_assert_refusal \
+    "modified unmarked skill" \
+    "${windows_profile}" \
+    "refusing to replace an unrecognized or modified Windows Copilot skill directory" || return 1
+  if ! grep -Fxq "user-modified" "${windows_profile}/.copilot/skills/grill-with-docs/SKILL.md" ||
+    [ -e "${windows_profile}/.copilot/skills/evidence-research" ]; then
+    echo "Expected preflight refusal to leave modified skill intact and avoid partial installs." >&2
+    return 1
+  fi
+
+  windows_profile="$(validation_workspace copilot-windows-symlink-skill-md)"
+  mkdir -p "${windows_profile}/.copilot/skills/grill-with-docs"
+  ln -s "${BASE_DIR}/home_files/.copilot/skills/grill-with-docs/SKILL.md" \
+    "${windows_profile}/.copilot/skills/grill-with-docs/SKILL.md"
+  copilot_windows_assert_refusal \
+    "symlinked SKILL.md in unmarked directory" \
+    "${windows_profile}" \
+    "refusing to replace an unrecognized or modified Windows Copilot skill directory" || return 1
+  if [ ! -L "${windows_profile}/.copilot/skills/grill-with-docs/SKILL.md" ]; then
+    echo "Expected unmarked directory with symlinked SKILL.md to remain untouched." >&2
+    return 1
+  fi
+
+  windows_profile="$(validation_workspace copilot-windows-unlisted-manifest)"
+  mkdir -p "${windows_profile}/.copilot/skills/handoff"
+  cp "${BASE_DIR}/home_files/.copilot/skills/handoff/SKILL.md" \
+    "${windows_profile}/.copilot/skills/handoff/SKILL.md"
+  printf '%s\n' \
+    '# Managed by dotfiles; do not edit.' \
+    evidence-research \
+    > "${windows_profile}/.copilot/.dotfiles-managed-skills"
+  copilot_windows_assert_refusal \
+    "manifest-unlisted skill" \
+    "${windows_profile}" \
+    "refusing to replace an unmanaged Windows Copilot skill directory" || return 1
+  if [ ! -f "${windows_profile}/.copilot/skills/handoff/SKILL.md" ] ||
+    [ -e "${windows_profile}/.copilot/skills/grill-with-docs" ] ||
+    [ "$(cat "${windows_profile}/.copilot/.dotfiles-managed-skills")" != $'# Managed by dotfiles; do not edit.\nevidence-research' ]; then
+    echo "Expected manifest-unlisted refusal to preserve target, manifest, and avoid partial installs." >&2
+    return 1
+  fi
+}
+
+copilot_windows_check_rollback_on_swap_failure() {
+  local tmp_bin
+  local windows_profile
+  local real_mv
+  local output
+
+  tmp_bin="$(validation_workspace copilot-windows-rollback-bin)"
+  windows_profile="$(validation_workspace copilot-windows-rollback-profile)"
+  real_mv="$(command -v mv)"
+
+  mkdir -p "${windows_profile}/.copilot/skills/evidence-research"
+  printf '%s\n' "original-version" > "${windows_profile}/.copilot/skills/evidence-research/marker.txt"
+  printf '%s\n' \
+    '# Managed by dotfiles; do not edit.' \
+    evidence-research \
+    > "${windows_profile}/.copilot/.dotfiles-managed-skills"
+
+  cat > "${tmp_bin}/mv" <<SH
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\${arg}" in
+    */handoff.staging)
+      exit 1
+      ;;
+  esac
+done
+exec "${real_mv}" "\$@"
+SH
+  chmod +x "${tmp_bin}/mv"
+
+  if output="$(
+    env -u USERPROFILE \
+      DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+      PATH="${tmp_bin}:${PATH}" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected simulated mid-swap failure to fail." >&2
+    return 1
+  fi
+  if [ "$(cat "${windows_profile}/.copilot/skills/evidence-research/marker.txt")" != "original-version" ] ||
+    [ -e "${windows_profile}/.copilot/skills/grill-with-docs" ] ||
+    [ "$(cat "${windows_profile}/.copilot/.dotfiles-managed-skills")" != $'# Managed by dotfiles; do not edit.\nevidence-research' ]; then
+    echo "Expected mid-swap failure to restore replaced skills, remove new partial installs, and keep manifest." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+  if find "${windows_profile}/.copilot" -mindepth 1 -maxdepth 1 \
+    -name '.dotfiles-skill-sync.*' -print -quit | grep -q .; then
+    echo "Expected successful rollback to remove staging workspace." >&2
+    return 1
+  fi
+
+  # Simulate SIGTERM immediately after a backup rename (before any post-mv bookkeeping).
+  tmp_bin="$(validation_workspace copilot-windows-sigterm-bin)"
+  windows_profile="$(validation_workspace copilot-windows-sigterm-profile)"
+  mkdir -p "${windows_profile}/.copilot/skills/evidence-research"
+  printf '%s\n' "pre-signal-version" > "${windows_profile}/.copilot/skills/evidence-research/marker.txt"
+  printf '%s\n' \
+    '# Managed by dotfiles; do not edit.' \
+    evidence-research \
+    > "${windows_profile}/.copilot/.dotfiles-managed-skills"
+
+  cat > "${tmp_bin}/mv" <<SH
+#!/usr/bin/env bash
+"${real_mv}" "\$@"
+status="\$?"
+for arg in "\$@"; do
+  case "\${arg}" in
+    */evidence-research.backup)
+      kill -TERM "\${PPID}"
+      ;;
+  esac
+done
+exit "\${status}"
+SH
+  chmod +x "${tmp_bin}/mv"
+
+  if output="$(
+    env -u USERPROFILE \
+      DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+      PATH="${tmp_bin}:${PATH}" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected SIGTERM after backup rename to abort sync." >&2
+    return 1
+  fi
+  if [ "$(cat "${windows_profile}/.copilot/skills/evidence-research/marker.txt")" != "pre-signal-version" ] ||
+    [ "$(cat "${windows_profile}/.copilot/.dotfiles-managed-skills")" != $'# Managed by dotfiles; do not edit.\nevidence-research' ]; then
+    echo "Expected SIGTERM right after backup rename to restore the backed-up skill from workspace." >&2
+    echo "${output}" >&2
+    return 1
+  fi
+  if find "${windows_profile}/.copilot" -mindepth 1 -maxdepth 1 \
+    -name '.dotfiles-skill-sync.*' -print -quit | grep -q .; then
+    echo "Expected SIGTERM rollback to remove staging workspace and lock." >&2
+    return 1
+  fi
+}
+
+copilot_windows_check_cache_cleanup_failure() {
+  local tmp_bin
+  local windows_profile
+  local output
+
+  tmp_bin="$(validation_workspace copilot-windows-cache-fail-bin)"
+  windows_profile="$(validation_workspace copilot-windows-cache-fail-profile)"
+
+  cat > "${tmp_bin}/find" <<'SH'
+#!/usr/bin/env bash
+exit 1
+SH
+  chmod +x "${tmp_bin}/find"
+
+  if output="$(
+    env -u USERPROFILE \
+      DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+      PATH="${tmp_bin}:${PATH}" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected cache-removal failure during staging to fail closed." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${output}" | grep -Fq "error: unable to clean staged cache files"; then
+    echo "Expected cache-cleanup failure diagnostic; got: ${output}" >&2
+    return 1
+  fi
+  if [ -e "${windows_profile}/.copilot/skills/evidence-research" ] ||
+    [ -e "${windows_profile}/.copilot/.dotfiles-managed-skills" ]; then
+    echo "Expected staging cache-cleanup failure to stop before swapping targets." >&2
+    return 1
+  fi
+  if find "${windows_profile}/.copilot" -mindepth 1 -maxdepth 1 \
+    -name '.dotfiles-skill-sync.*' -print -quit | grep -q .; then
+    echo "Expected failed staging run to clean up its staging workspace." >&2
+    return 1
+  fi
+}
+
+copilot_windows_check_exclusive_lock() {
+  local windows_profile
+  local external_dir
+  local output
+
+  windows_profile="$(validation_workspace copilot-windows-lock-held)"
+  mkdir -p "${windows_profile}/.copilot/.dotfiles-skill-sync.lock"
+  if output="$(
+    env -u USERPROFILE \
+      DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected active per-profile lock to block concurrent Windows skill sync." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${output}" | grep -Fq "another Windows Copilot skill sync is already in progress"; then
+    echo "Expected active lock diagnostic; got: ${output}" >&2
+    return 1
+  fi
+  if [ ! -d "${windows_profile}/.copilot/.dotfiles-skill-sync.lock" ] ||
+    [ -e "${windows_profile}/.copilot/skills" ]; then
+    echo "Expected blocked sync to preserve existing lock and avoid mutating skills." >&2
+    return 1
+  fi
+
+  windows_profile="$(validation_workspace copilot-windows-lock-symlink)"
+  external_dir="$(validation_workspace copilot-windows-lock-external)"
+  mkdir -p "${windows_profile}/.copilot"
+  ln -s "${external_dir}" "${windows_profile}/.copilot/.dotfiles-skill-sync.lock"
+  if output="$(
+    env -u USERPROFILE \
+      DOTFILES_COPILOT_WINDOWS_PROFILE="${windows_profile}" \
+      helpers/copilot_windows_skills.sh 2>&1
+  )"; then
+    echo "Expected symlinked per-profile lock path to be refused." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${output}" | grep -Fq "refusing to use a symlinked Windows Copilot sync lock"; then
+    echo "Expected symlinked lock diagnostic; got: ${output}" >&2
+    return 1
+  fi
+  if [ ! -L "${windows_profile}/.copilot/.dotfiles-skill-sync.lock" ]; then
+    echo "Expected symlinked lock path to remain untouched." >&2
+    return 1
+  fi
+}
+
+check_copilot_windows_skills_sync() {
+  status "Checking WSL copilot_windows skills mirror"
+  copilot_windows_check_host_scoping || return 1
+  copilot_windows_check_sync_upgrade_and_orphans || return 1
+  copilot_windows_check_profile_resolution || return 1
+  copilot_windows_check_refusals || return 1
+  copilot_windows_check_exclusive_lock || return 1
+  copilot_windows_check_cache_cleanup_failure || return 1
+  copilot_windows_check_rollback_on_swap_failure || return 1
+}
+
 check_copilot_setup_links_agents() {
   status "Checking Copilot setup links managed agents"
   local tmp_home

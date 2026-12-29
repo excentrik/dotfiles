@@ -286,6 +286,7 @@ validation_run_full_suite() {
   check_copilot_agents
   check_copilot_setup_merges_experimental_default
   check_copilot_setup_links_skills
+  check_copilot_windows_skills_sync
   check_copilot_setup_links_agents
   check_copilot_setup_installs_default_plugin
   check_copilot_wrapper_supports_experimental_opt_out

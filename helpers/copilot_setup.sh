@@ -9,18 +9,11 @@ fi
 # GitHub Copilot CLI currently requires Node.js 24+ at runtime.
 COPILOT_MIN_NODE_MAJOR="24"
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${BASE_DIR}/helpers/copilot_skills.sh"
 LOCAL_NODE_INSTALL_DIR="$HOME/.local/node-v${COPILOT_MIN_NODE_MAJOR}"
 LOCAL_NODE_BIN_DIR="$HOME/.local/bin"
 VOLTA_HOME_DIR="${VOLTA_HOME:-$HOME/.volta}"
 VOLTA_BIN_DIR="${VOLTA_HOME_DIR}/bin"
-COPILOT_SKILLS=(
-    evidence-research
-    grill-with-docs
-    handoff
-    personal-review
-    tdd
-    teach
-)
 COPILOT_AGENTS=(code-implementer)
 COPILOT_PLUGIN_NAME="impeccable"
 COPILOT_PLUGIN_SOURCE="pbakaus/impeccable"

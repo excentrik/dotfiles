@@ -1,0 +1,11 @@
+# Mirror repository-managed Copilot skills into the Windows user's
+# %USERPROFILE%\.copilot\skills directory on WSL hosts.
+- depends:
+    - copilot
+
+- shell:
+  -
+    command: helpers/copilot_windows_skills.sh
+    stdout: true
+    stdin: true
+    stderr: true
