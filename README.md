@@ -146,6 +146,8 @@ The `tmux` role expects tmux >= 3.2 for the full configuration. tmux >= 3.3 is r
 
 Tmux saves and restores use dotfiles-owned guards around the installed resurrect/continuum plugins. Empty or malformed snapshots leave the fresh session intact. Saves stage and validate the layout and pane-content archive before atomically publishing `last`; unchanged layouts refresh their contents without creating another snapshot. New snapshot generations retain at least five backups and honor `@resurrect-delete-backup-after` (30 days by default). The managed systemd drop-in skips saving when the server has already exited. Installing the `tmux` role reloads the user manager and applies the guards to an existing server without restarting its sessions.
 
+On Linux with a running systemd user manager (systemd >= 253), `run-isolated COMMAND [ARG...]` starts an opt-in application scope with `OOMPolicy=stop`, retaining its terminal, working directory, environment, and exit status. For example, `run-isolated copilot` keeps that application's OOM handling separate from WSL's `init.scope`; it does not impose a memory cap or prevent all system-wide memory exhaustion.
+
 You can run these installation commands safely multiple times, if you think that helps with better installation.
 
 `./install` updates submodules to the commits recorded by this repository by default. To intentionally update submodules from their upstream remotes before installing, set `DOTFILES_UPDATE_SUBMODULES=1`.
