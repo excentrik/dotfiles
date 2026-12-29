@@ -82,13 +82,14 @@ activate_tmux_guards() {
      systemctl --user show-environment >/dev/null 2>&1; then
     systemctl --user daemon-reload
   fi
-  if [ -x "$HOME/bin/tmux-plugins" ] && tmux has-session 2>/dev/null; then
+  if [ -f "$tpm_dir/tpm" ] && [ -x "$HOME/bin/tmux-plugins" ] && tmux has-session 2>/dev/null; then
     bash "$HOME/bin/tmux-plugins"
   fi
 }
 
 if [ ! -x "$tpm_install" ]; then
   echo "TPM install script not found at $tpm_install; skipping tmux plugin install." >&2
+  activate_tmux_guards
   exit 0
 fi
 

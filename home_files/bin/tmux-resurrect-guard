@@ -95,29 +95,40 @@ use_directory() {
 }
 
 prune_generations() {
-  local directory count=0 days
+  local entry last_target count=0 days
   days="$(tmux show-option -gqv @resurrect-delete-backup-after)"
   days="${days:-30}"
   case "$days" in ""|*[!0-9]*) return ;; esac
-  while IFS= read -r directory; do
-    [ -d "$directory" ] || continue
+  last_target="$(readlink "$storage/last" || true)"
+  while IFS= read -r entry; do
+    [ -d "$entry" ] || continue
     count=$((count + 1))
     [ "$count" -gt 5 ] || continue
-    [ "$directory" != "$generation" ] || continue
-    if [ -n "$(find "$directory" -prune -mtime "+$days" -print)" ]; then
-      rm -rf -- "$directory"
+    [ "$entry" != "$generation" ] || continue
+    if [ -n "$(find "$entry" -prune -mtime "+$days" -print)" ]; then
+      rm -rf -- "$entry"
     fi
   done < <(printf '%s\n' "$storage"/.snapshot-* | LC_ALL=C sort -r)
+  while IFS= read -r entry; do
+    [ -f "$entry" ] && [ ! -L "$entry" ] || continue
+    [ "${entry##*/}" != "$last_target" ] || continue
+    count=$((count + 1))
+    [ "$count" -gt 5 ] || continue
+    if [ -n "$(find "$entry" -prune -mtime "+$days" -print)" ]; then
+      rm -f -- "$entry"
+    fi
+  done < <(printf '%s\n' "$storage"/tmux_resurrect_*.txt | LC_ALL=C sort -r)
 }
 
 save_snapshot() {
-  local layout target directory capture
+  local layout target directory capture timestamp
   # A normal server exit must not replace the last good save or fail ExecStop.
   tmux has-session 2>/dev/null || return 0
   [ -f "$plugin/scripts/save.sh" ] || return 1
-  stage="$(mktemp -d "$storage/.save-XXXXXXXX")"
-  use_directory "$stage"
-  if ! bash "$plugin/scripts/save.sh" "${1:-quiet}"; then
+  stage="$(mktemp -d "$storage/.save-XXXXXXXX")" || return 1
+  [ -n "$stage" ] && [ -d "$stage" ] || return 1
+  use_directory "$stage" || return 1
+  if ! bash "$plugin/scripts/save.sh" ${1:+"$1"}; then
     report_save_error "tmux save failed; preserving the previous snapshot."
     return 1
   fi
@@ -125,7 +136,7 @@ save_snapshot() {
     report_save_error "tmux produced an empty or invalid snapshot; preserving the previous save."
     return 1
   fi
-  capture="$(tmux show-option -gqv @resurrect-capture-pane-contents)"
+  capture="$(tmux show-option -gqv @resurrect-capture-pane-contents)" || return 1
   if [ "$capture" = on ] && ! valid_archive "$stage/pane_contents.tar.gz"; then
     report_save_error "tmux pane-content archive is invalid; preserving the previous save."
     return 1
@@ -135,29 +146,31 @@ save_snapshot() {
     target="$(readlink "$storage/last" || true)"
     case "$target" in .snapshot-*/*) directory="$storage/${target%/*}" ;; esac
     if [ -f "$stage/pane_contents.tar.gz" ]; then
-      mv -f -- "$stage/pane_contents.tar.gz" "$directory/pane_contents.tar.gz"
+      mv -f -- "$stage/pane_contents.tar.gz" "$directory/pane_contents.tar.gz" || return 1
     fi
     rm -f -- "$storage/.last-save-error"
     return 0
   fi
-  target="$(readlink "$stage/last")"
+  target="$(readlink "$stage/last")" || return 1
   layout="${target##*/}"
-  [ -f "$stage/$layout" ] || return 1
-  generation="$storage/.snapshot-$(date +%Y%m%dT%H%M%S)-${stage##*.save-}"
-  mv -- "$stage" "$generation"
+  [ -n "$layout" ] && [ -f "$stage/$layout" ] || return 1
+  timestamp="$(date +%Y%m%dT%H%M%S)" || return 1
+  generation="$storage/.snapshot-$timestamp-${stage##*.save-}"
+  mv -- "$stage" "$generation" || return 1
   stage=""
   # Keep the layout and pane-content archive together; publish only their pointer.
   pointer="$storage/.last-$$"
-  ln -s "${generation##*/}/$layout" "$pointer"
+  ln -s "${generation##*/}/$layout" "$pointer" || return 1
   if [ -f "$storage/last" ] && [ ! -L "$storage/last" ]; then
-    cp -p -- "$storage/last" "$storage/tmux_resurrect_previous-$$.txt"
+    cp -p -- "$storage/last" "$storage/tmux_resurrect_previous-$$.txt" || return 1
   fi
-  mv -f -- "$pointer" "$storage/last"
+  mv -f -- "$pointer" "$storage/last" || return 1
   pointer=""
   rm -f -- "$storage/.last-save-error"
-  tmux set-option -gq @resurrect-dir "$original_option"
-  if [ -z "$original_option" ]; then
-    tmux set-option -gu @resurrect-dir
+  if [ -n "$original_option" ]; then
+    tmux set-option -gq @resurrect-dir "$original_option" || return 1
+  else
+    tmux set-option -gu @resurrect-dir || return 1
   fi
   overridden=0
   prune_generations
@@ -196,11 +209,15 @@ fi
 
 prepare
 case "$action" in
-  save) save_snapshot "${1:-quiet}" ;;
+  save) save_snapshot "${1:-}" ;;
   restore|restore-auto) restore_snapshot ;;
   stop)
     result=0
-    save_snapshot quiet || result=$?
+    if save_snapshot quiet; then
+      :
+    else
+      result=$?
+    fi
     cleanup
     locked=0
     if tmux has-session 2>/dev/null; then
