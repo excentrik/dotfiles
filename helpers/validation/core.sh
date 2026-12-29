@@ -254,6 +254,7 @@ check_rex_project_picker() {
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -293,9 +294,14 @@ wrapper_bin = home / "bin"
 wrapper_bin.mkdir(mode=0o700)
 wrapper_link = wrapper_bin / "copilot"
 wrapper_link.symlink_to(Path("home_files/bin/copilot").resolve())
+safe_bin = home / "safe-bin"
+safe_bin.mkdir(mode=0o700)
+bash_path = shutil.which("bash")
+assert bash_path is not None
+(safe_bin / "bash").symlink_to(bash_path)
 wrapper_env = dict(
     env,
-    PATH=f"{wrapper_bin}:/usr/bin:/bin",
+    PATH=f"{wrapper_bin}:{safe_bin}",
     VOLTA_HOME=str(home / "no-volta"),
 )
 before = config.read_bytes()
