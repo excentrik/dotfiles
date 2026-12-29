@@ -213,8 +213,17 @@ finally:
 
 
 def git(*args: str, cwd: Path) -> str:
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("GIT_") and key != "XDG_CONFIG_HOME"
+    }
+    env.update({
+        "HOME": str(cwd),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    })
     result = subprocess.run(
         ["git", *args],
         cwd=cwd,
